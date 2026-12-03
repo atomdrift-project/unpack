@@ -293,3 +293,177 @@ fn terminal_escape_does_not_rewrite_nested_function_bodies() {
     let retained = deferred(&out);
     assert_eq!(original, retained);
 }
+/// The self-redefining decoder current javascript-obfuscator releases emit:
+/// the outer function reads the table once and replaces itself with the
+/// index-adjusting reader, reached through offset-shifting wrappers.
+const LAZY: &str = r"'use strict';
+function a1_0x5e(){const v=['x19','44a','22b','Chrome','User Data','chrome.e','eval','raw.githubusercontent.com','x8','x9','x10','x11','x12','x13','x14','x15','x16','x17','x18','x20','x21','x22'];a1_0x5e=function(){return v;};return a1_0x5e();}
+(function(t,e){function w(x,y){return a1_0x2f(y-0x7,x);}const a=t();while(!![]){try{const c=parseInt(w(0x1,0x17))/0x1+-parseInt(w(0x2,0x18))/0x2;if(c===e)break;else a['push'](a['shift']());}catch(f){a['push'](a['shift']());}}}(a1_0x5e,0x21));
+function a1_0x41(p,q){return a1_0x2f(q-0x3,p);}
+function a1_0x2f(p,q){const r=a1_0x5e();return a1_0x2f=function(s,u){s=s-0x10;let v=r[s];return v;},a1_0x2f(p,q);}
+function run(){function k(m,n){return a1_0x41(m,n- -0x2);}console.log(k(0x0,0x13),a1_0x41(0x0,0x16)+a1_0x41(0x0,0x17));globalThis[a1_0x41(0x1,0x18)](a1_0x41(0x1,0x19));}
+";
+#[test]
+fn reduces_self_redefining_decoder_through_offset_wrappers() {
+    let out = reduce(LAZY).expect("lazy decoder with proved rotation");
+    assert!(
+        out.contains(r#"console.log("Chrome","User Datachrome.e")"#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"globalThis["eval"]("raw.githubusercontent.com")"#),
+        "{out}"
+    );
+    let split = LAZY.replace(
+        "globalThis[",
+        "require('chi'+'ld_'+'pro'+'cess');globalThis[",
+    );
+    let out = reduce(&split).expect("split strings beside lookups");
+    assert!(out.contains(r#"require("child_process")"#), "{out}");
+    // A default value is evaluated in the enclosing scope; it declares nothing.
+    let defaults = LAZY.replace(
+        "function run(){",
+        "function late(z=a1_0x41(0x0,0x13),{y:w=a1_0x41(0x0,0x16)}={}){return z+w;}function run(){",
+    );
+    let out = reduce(&defaults).expect("lookups in parameter defaults");
+    assert!(
+        out.contains(r#"function late(z="44a",{y:w="User Data"}={})"#),
+        "{out}"
+    );
+    // Destructuring into properties reads the alias; destructuring into the
+    // alias writes it.
+    let aliased = LAZY
+        .replace(
+            "function run(){function k(m,n){return a1_0x41(m,n- -0x2);}",
+            "function run(){var o={},k=a1_0x2f;[o[k(0x13)],o.b]=[1,2];",
+        )
+        .replace("k(0x0,0x13)", "k(0x12)");
+    let out = reduce(&aliased).expect("var alias read by a destructuring target");
+    assert!(
+        out.contains(r#"[o["User Data"],o.b]=[1,2];console.log("Chrome","#),
+        "{out}"
+    );
+    // A written alias is no alias: the decoder escapes into a variable.
+    assert!(reduce(&aliased.replace("o.b]=[1,2]", "k]=[1,2]")).is_none());
+    assert!(reduce(&aliased.replace("o.b]=[1,2]", "o.b]=[1,2];for(k in o);")).is_none());
+    // A parameter named like a wrapper still shadows it.
+    let shadowed = LAZY.replace(
+        "function run(){",
+        "console.log(a1_0x41(0x0,0x13),a1_0x41(0x0,0x16),a1_0x41(0x0,0x17));function run(a1_0x41=unknown){",
+    );
+    let out = reduce(&shadowed).expect("unshadowed lookups reduce");
+    assert!(
+        out.contains(r#"console.log("44a","User Data","chrome.e")"#),
+        "{out}"
+    );
+    assert!(
+        out.contains("console.log(k(0x0,0x13),a1_0x41(0x0,0x16)"),
+        "{out}"
+    );
+}
+#[test]
+fn rejects_lazy_decoder_lookalikes() {
+    for (from, to) in [
+        // The rotation target is never reached: every rotation is tried once.
+        ("(a1_0x5e,0x21)", "(a1_0x5e,0x7777)"),
+        // The reader transforms the value.
+        ("return v;},a1_0x2f", "return v+'x';},a1_0x2f"),
+        // The first call must forward the outer parameters unchanged.
+        ("a1_0x2f(p,q);}", "a1_0x2f(q,p);}"),
+        // Extra work before the redefinition.
+        (
+            "const r=a1_0x5e();return",
+            "const r=a1_0x5e();audit();return",
+        ),
+        // The decoder is replaced again elsewhere.
+        ("function run(){", "a1_0x2f=unknown;function run(){"),
+        // The redefinition must target the decoder itself.
+        ("return a1_0x2f=function", "return a1_0x41=function"),
+        // The table escapes the reader.
+        ("let v=r[s];", "let v=r[s];r.reverse();"),
+    ] {
+        let changed = LAZY.replace(from, to);
+        assert_ne!(changed, LAZY, "{from}");
+        assert!(reduce(&changed).is_none(), "{from} -> {to}");
+    }
+}
+#[test]
+fn adversarial_tables_bail_out_cheaply() {
+    // Truncated mid-table.
+    for cut in [40, 120, 200, LAZY.len() / 2, LAZY.len() - 30] {
+        let _ = reduce(LAZY.get(..cut).expect("ASCII fixture"));
+    }
+    // A maximal table with an unreachable target: bounded by the table size
+    // and the evaluation fuel, not by the checksum.
+    let entries: Vec<String> = (0..MAX_TABLE).map(|i| format!("'{i}x'")).collect();
+    let huge = LAZY
+        .replace(
+            "const v=['x19'",
+            &format!("const v=[{},'x19'", entries.join(",")),
+        )
+        .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
+    let started = std::time::Instant::now();
+    assert!(reduce(&huge).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let mut bounded: Vec<String> = (0..MAX_TABLE - 30).map(|i| format!("'{i}x'")).collect();
+    bounded.push("'x19'".into());
+    let unreachable = LAZY
+        .replace("const v=['x19'", &format!("const v=[{}", bounded.join(",")))
+        .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
+    let started = std::time::Instant::now();
+    assert!(reduce(&unreachable).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // More aliases than decoders are kept, each written once.
+    let aliases: String = (0..=MAX_DECODERS)
+        .map(|i| format!("var k{i}=a1_0x2f;k{i}=0;"))
+        .collect();
+    let flooded = LAZY.replace("function run(){", &format!("function run(){{{aliases}"));
+    let started = std::time::Instant::now();
+    assert!(reduce(&flooded).is_none());
+    let unwritten = flooded.replace("=0;", ";");
+    assert!(reduce(&unwritten).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+#[test]
+fn producer_text_gate_matches_minified_and_formatted_producers() {
+    for yes in [
+        "function a(){const v=[];a=function(){return v;};return a();}",
+        "function e() {\n  const cR = [];\n  e = function () {\n    return cR;\n  };\n  return e();\n}",
+        "x$=function(){return v},return x$()",
+    ] {
+        assert!(producer_text(yes), "{yes}");
+    }
+    for no in [
+        "a=function(){return v;};return b();",
+        "a==function(){return v;};return a();",
+        "a=function(x){return v;};return a();",
+        "a=function(){return v;};return a(1);",
+        "=function(){return v;};return ();",
+        "function",
+        "=function",
+        "a=function(){return",
+        "",
+    ] {
+        assert!(!producer_text(no), "{no}");
+    }
+    let long = format!(
+        "{}=function(){{return v;}};return {}();",
+        "a".repeat(300),
+        "a".repeat(300)
+    );
+    assert!(!producer_text(&long));
+}
+#[test]
+fn reduces_log_electron_lazy_decoder_excerpt() {
+    // An Electron stealer's bundle: a 3168-entry table, an 11-term checksum,
+    // and every lookup through a swapped-argument offset wrapper.
+    let source = include_str!("../testdata/obfuscator-io/lazy-decoder-excerpt.js");
+    let out = reduce(source).expect("proved rotation");
+    assert!(out.contains(r#"const name="log-electron";"#));
+    assert!(out.contains(r#"const repository="carfulot/log-electron";"#));
+    assert!(out.contains(
+        r#"const testing="https://raw.githubusercontent.com/carfulot/log-electron/master/src/core/testing";"#
+    ));
+    // The checksum is never rewritten.
+    assert!(out.contains("parseInt(_0x14ecfa(0xb4f,0xbe1))"));
+}

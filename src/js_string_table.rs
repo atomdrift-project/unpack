@@ -10,7 +10,9 @@ use tree_sitter::{Node, Tree};
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
-const MAX_TABLE: usize = 4096;
+const MAX_TABLE: usize = 16384;
+/// Decoders and their aliases; obfuscators alias the decoder in every function.
+const MAX_DECODERS: usize = 4096;
 const MAX_NODES: usize = 1_000_000;
 const MAX_FUEL: usize = 2_000_000;
 type Span = (usize, usize);
@@ -114,6 +116,8 @@ struct Decoder {
     plain: bool,
     alias_value: Option<Span>,
     available_at: usize,
+    /// The start of the decoder's own one-time redefinition, if it has one.
+    self_write: Option<usize>,
 }
 struct Context<'a> {
     source: &'a str,
@@ -123,6 +127,9 @@ struct Context<'a> {
     objects: Vec<Object>,
     proxies: Vec<Proxy<'a>>,
     decoders: Vec<Decoder>,
+    /// Positions in `proxies` and `decoders`, by name.
+    proxy_names: HashMap<String, Vec<usize>>,
+    decoder_names: HashMap<String, Vec<usize>>,
     active: usize,
     rotation: usize,
     fuel: Cell<usize>,
@@ -389,8 +396,13 @@ fn render_reduced<'a>(ctx: &Context<'a>, n: Node<'a>, depth: usize) -> Option<St
     if depth > 48 {
         return None;
     }
+    // Constant joins are the obfuscator's split strings ('htt' + 'p').
     if let Some(value) = ctx.eval(n, &HashMap::new(), 0)
-        && (value.decoded || matches!(n.kind(), "member_expression" | "subscript_expression"))
+        && (value.decoded
+            || matches!(
+                n.kind(),
+                "member_expression" | "subscript_expression" | "binary_expression"
+            ))
         && let Value::String(value) = value.value
     {
         return serde_json::to_string(&value).ok();
@@ -430,18 +442,19 @@ fn render_reduced<'a>(ctx: &Context<'a>, n: Node<'a>, depth: usize) -> Option<St
     }
     None
 }
+/// `n` with every reducible descendant reduced, or `None` when the subtree is
+/// too deep to render whole; the caller then reduces its parts one by one.
 fn render_children<'a>(ctx: &Context<'a>, n: Node<'a>, depth: usize) -> Option<String> {
     if depth > 48 {
-        return Some(text(n, ctx.source)?.to_owned());
+        return None;
     }
     if let Some(value) = render_reduced(ctx, n, depth + 1) {
         return Some(value);
     }
     let mut out = text(n, ctx.source)?.to_owned();
     for child in children(n).into_iter().rev() {
-        if let Some(value) = render_children(ctx, child, depth + 1)
-            && Some(value.as_str()) != text(child, ctx.source)
-        {
+        let value = render_children(ctx, child, depth + 1)?;
+        if Some(value.as_str()) != text(child, ctx.source) {
             out.replace_range(
                 child.start_byte() - n.start_byte()..child.end_byte() - n.start_byte(),
                 &value,
@@ -714,30 +727,40 @@ fn table_reference_region(
     let d = ctx.decoders.get(ctx.active)?;
     let table = ctx.tables.get(d.table)?;
     // References to a shadowing parameter are not escapes of the decoder.
-    // Audit every decoder sharing this table, not just the first checksum leg.
+    // Audit every decoder sharing this table, not just the first checksum leg,
+    // in one pass over the references.
+    let mut sharing: HashMap<&str, Vec<&Decoder>> = HashMap::new();
+    let mut alias_values = std::collections::HashSet::new();
     for decoder in ctx.decoders.iter().filter(|other| other.table == d.table) {
-        if !all
-            .iter()
-            .filter(|n| {
-                n.kind() == "identifier"
-                    && covers(decoder.visible, n.start_byte())
-                    && text(**n, ctx.source) == Some(decoder.name.as_str())
-                    && ctx.resolves(&decoder.name, n.start_byte(), decoder.binding)
+        sharing
+            .entry(decoder.name.as_str())
+            .or_default()
+            .push(decoder);
+        alias_values.extend(decoder.alias_value);
+    }
+    for &n in all {
+        if n.kind() != "identifier" {
+            continue;
+        }
+        let Some(decoders) = text(n, ctx.source).and_then(|name| sharing.get(name)) else {
+            continue;
+        };
+        let called = || {
+            n.parent().is_some_and(|p| {
+                p.kind() == "call_expression"
+                    && p.child_by_field_name("function")
+                        .is_some_and(|f| f.byte_range() == n.byte_range())
             })
-            .all(|n| {
-                covers(decoder.function, n.start_byte())
+        };
+        let escapes = decoders.iter().any(|decoder| {
+            covers(decoder.visible, n.start_byte())
+                && ctx.resolves(&decoder.name, n.start_byte(), decoder.binding)
+                && !(covers(decoder.function, n.start_byte())
                     || n.start_byte() == decoder.binding
-                    || ctx.decoders.iter().any(|alias| {
-                        alias.table == decoder.table
-                            && alias.alias_value == Some((n.start_byte(), n.end_byte()))
-                    })
-                    || n.parent().is_some_and(|p| {
-                        p.kind() == "call_expression"
-                            && p.child_by_field_name("function")
-                                .is_some_and(|f| f.byte_range() == n.byte_range())
-                    })
-            })
-        {
+                    || alias_values.contains(&(n.start_byte(), n.end_byte()))
+                    || called())
+        });
+        if escapes {
             return None;
         }
     }
@@ -832,28 +855,56 @@ fn visible_scope(mut node: Node<'_>) -> Span {
     }
     (0, usize::MAX)
 }
+/// Assignments, updates and `for ... in/of` heads, by the names they write.
+type Writes<'a> = HashMap<&'a str, Vec<Node<'a>>>;
 fn identifier_writes(
-    all: &[Node<'_>],
+    writes: &Writes<'_>,
     name: &str,
     visible: Span,
-    source: &str,
     expected: usize,
     bindings: &HashMap<String, Vec<Binding>>,
+    allowed: Option<usize>,
 ) -> bool {
-    all.iter().any(|n| {
-        covers(visible, n.start_byte())
+    writes.get(name).into_iter().flatten().any(|n| {
+        Some(n.start_byte()) != allowed
+            && covers(visible, n.start_byte())
             && resolves_at(bindings, name, n.start_byte(), expected)
-            && matches!(
-                n.kind(),
-                "assignment_expression" | "augmented_assignment_expression" | "update_expression"
-            )
-            && n.child_by_field_name("left")
-                .or_else(|| n.child_by_field_name("argument"))
-                .and_then(|n| text(n, source))
-                == Some(name)
     })
 }
-
+/// Every identifier write, keyed by name, for [`identifier_writes`].
+/// Destructuring writes each bound name; property targets write none.
+fn write_nodes<'a>(all: &[Node<'a>], source: &'a str) -> Option<Writes<'a>> {
+    let mut out: Writes<'a> = HashMap::new();
+    for &n in all {
+        if !matches!(
+            n.kind(),
+            "assignment_expression"
+                | "augmented_assignment_expression"
+                | "update_expression"
+                | "for_in_statement"
+        ) {
+            continue;
+        }
+        let Some(target) = n
+            .child_by_field_name("left")
+            .or_else(|| n.child_by_field_name("argument"))
+            .map(unwrap)
+        else {
+            continue;
+        };
+        let names = if matches!(target.kind(), "array_pattern" | "object_pattern") {
+            pattern_bindings(target)?
+        } else {
+            vec![target]
+        };
+        for name in names {
+            if let Some(name) = text(name, source) {
+                out.entry(name).or_default().push(n);
+            }
+        }
+    }
+    Some(out)
+}
 /// ECMAScript `ToInt32`.
 #[expect(
     clippy::cast_possible_truncation,
@@ -976,7 +1027,32 @@ fn resolves_at(
         .filter(|b| b.scope.1 - b.scope.0 == width)
         .all(|b| b.declaration == declaration)
 }
+/// The `items` called `name`, in order, through a position index.
+fn named<'s, T>(
+    names: &'s HashMap<String, Vec<usize>>,
+    name: &str,
+    items: &'s [T],
+) -> impl Iterator<Item = &'s T> {
+    names
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter_map(|&i| items.get(i))
+}
 impl<'a> Context<'a> {
+    fn index(&mut self) {
+        self.proxy_names.clear();
+        for (i, p) in self.proxies.iter().enumerate() {
+            self.proxy_names.entry(p.name.clone()).or_default().push(i);
+        }
+        self.decoder_names.clear();
+        for (i, d) in self.decoders.iter().enumerate() {
+            self.decoder_names
+                .entry(d.name.clone())
+                .or_default()
+                .push(i);
+        }
+    }
     fn resolves(&self, name: &str, at: usize, declaration: usize) -> bool {
         resolves_at(&self.bindings, name, at, declaration)
     }
@@ -1092,7 +1168,7 @@ impl<'a> Context<'a> {
                 // same rotated table. Resolve the actual callee while keeping
                 // the selected table and all lexical-binding checks.
                 let active_table = self.decoders.get(self.active).map(|d| d.table);
-                let d = self.decoders.iter().find(|d| {
+                let d = named(&self.decoder_names, name, &self.decoders).find(|d| {
                     Some(d.table) == active_table
                         && d.name == name
                         && covers(d.visible, n.start_byte())
@@ -1146,9 +1222,7 @@ impl<'a> Context<'a> {
                         decoded: a.decoded,
                     });
                 }
-                let p = self
-                    .proxies
-                    .iter()
+                let p = named(&self.proxy_names, name, &self.proxies)
                     .filter(|p| {
                         p.name == name
                             && covers(p.visible, n.start_byte())
@@ -1189,6 +1263,31 @@ fn nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
         }
     }
 }
+/// The identifiers a binding or assignment pattern declares or writes.
+/// Default values, computed keys and property targets (`[o[k]] = v`) are
+/// read, not bound.
+fn pattern_bindings(pattern: Node<'_>) -> Option<Vec<Node<'_>>> {
+    let mut out = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(n) = pending.pop() {
+        if out.len() + pending.len() > MAX_NODES {
+            return None;
+        }
+        match n.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => out.push(n),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(n.child_by_field_name("left"));
+            }
+            "pair_pattern" => pending.extend(n.child_by_field_name("value")),
+            "member_expression" | "subscript_expression" => {}
+            _ => {
+                let mut cursor = n.walk();
+                pending.extend(n.children(&mut cursor));
+            }
+        }
+    }
+    Some(out)
+}
 fn declaration(n: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     if n.kind() != "variable_declarator" {
         return None;
@@ -1198,6 +1297,55 @@ fn declaration(n: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
         n.child_by_field_name("value")?,
     ))
 }
+/// The self-redefining reader `function D(a, b) { const t = T(); return D =
+/// function (i, k) { ... }, D(a, b); }`: its table read, the replacement
+/// reader, and the start of the redefinition. The first call forwards the
+/// parameters unchanged, so every call behaves as the replacement does.
+fn lazy_reader<'a>(
+    name: &str,
+    parameters: &[String],
+    statements: &[Node<'a>],
+    source: &str,
+) -> Option<(Node<'a>, Node<'a>, usize)> {
+    let &[read, result] = statements else {
+        return None;
+    };
+    if !matches!(read.kind(), "lexical_declaration" | "variable_declaration")
+        || result.kind() != "return_statement"
+        || parameters.is_empty()
+    {
+        return None;
+    }
+    let sequence = unwrap(result.named_child(0)?);
+    if sequence.kind() != "sequence_expression" {
+        return None;
+    }
+    let &[assignment, call] = children(sequence).as_slice() else {
+        return None;
+    };
+    let (assignment, call) = (unwrap(assignment), unwrap(call));
+    let reader = unwrap(assignment.child_by_field_name("right")?);
+    if assignment.kind() != "assignment_expression"
+        || text(assignment.child_by_field_name("left")?, source) != Some(name)
+        || reader.kind() != "function_expression"
+        || reader.child_by_field_name("name").is_some()
+        || text(reader, source)?.trim_start().starts_with("async")
+        || call.kind() != "call_expression"
+        || text(call.child_by_field_name("function")?, source) != Some(name)
+    {
+        return None;
+    }
+    let forwarded = children(call.child_by_field_name("arguments")?);
+    if forwarded.len() != parameters.len()
+        || !forwarded
+            .iter()
+            .zip(parameters)
+            .all(|(a, p)| a.kind() == "identifier" && text(*a, source) == Some(p.as_str()))
+    {
+        return None;
+    }
+    Some((read, reader, assignment.start_byte()))
+}
 fn is_function(n: Node<'_>) -> bool {
     matches!(n.kind(), "function_declaration" | "function_expression")
 }
@@ -1205,6 +1353,148 @@ fn function_name(n: Node<'_>, source: &str) -> Option<String> {
     Some(text(n.child_by_field_name("name")?, source)?.to_owned())
 }
 
+/// Whether `source` spells a self-caching producer's tail, `T = function ()
+/// { return a; }; return T();`, in one linear scan. This rejects ordinary
+/// sources before the syntax-tree walk.
+fn producer_text(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    memchr::memmem::find_iter(bytes, b"function").any(|at| producer_at(bytes, at))
+}
+fn producer_at(bytes: &[u8], at: usize) -> bool {
+    const MAX_NAME: usize = 256;
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let space = |i: &mut usize| {
+        while bytes.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+    };
+    let byte = |i: &mut usize, want: u8| {
+        space(i);
+        let found = bytes.get(*i) == Some(&want);
+        *i += usize::from(found);
+        found
+    };
+    let word = |i: &mut usize, want: &[u8]| {
+        space(i);
+        let found = bytes.get(*i..).is_some_and(|rest| rest.starts_with(want))
+            && !bytes.get(*i + want.len()).copied().is_some_and(ident);
+        if found {
+            *i += want.len();
+        }
+        found
+    };
+    let name = |i: &mut usize| {
+        space(i);
+        let start = *i;
+        while *i - start <= MAX_NAME && bytes.get(*i).copied().is_some_and(ident) {
+            *i += 1;
+        }
+        (start < *i && *i - start <= MAX_NAME)
+            .then(|| bytes.get(start..*i))
+            .flatten()
+    };
+    // Backwards over `T =`.
+    let mut end = at;
+    while end > 0 && bytes.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
+        end -= 1;
+    }
+    if end == 0 || bytes.get(end - 1) != Some(&b'=') {
+        return false;
+    }
+    end -= 1;
+    while end > 0 && bytes.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && end - start < MAX_NAME && bytes.get(start - 1).copied().is_some_and(ident) {
+        start -= 1;
+    }
+    let Some(producer) = bytes.get(start..end).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let mut i = at + b"function".len();
+    if !(byte(&mut i, b'(')
+        && byte(&mut i, b')')
+        && byte(&mut i, b'{')
+        && word(&mut i, b"return")
+        && name(&mut i).is_some())
+    {
+        return false;
+    }
+    byte(&mut i, b';');
+    if !byte(&mut i, b'}') {
+        return false;
+    }
+    let _ = byte(&mut i, b';') || byte(&mut i, b',');
+    word(&mut i, b"return")
+        && name(&mut i) == Some(producer)
+        && byte(&mut i, b'(')
+        && byte(&mut i, b')')
+}
+/// The string tables held by self-caching producers, `function T() { const
+/// a = ['...', ...]; T = function () { return a; }; return T(); }`.
+fn tables(root: Node<'_>, source: &str) -> Vec<Table> {
+    let array = root.language().id_for_node_kind("array", true);
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    loop {
+        let value = cursor.node();
+        visited += 1;
+        if visited > MAX_NODES || out.len() > 8 {
+            return Vec::new();
+        }
+        if !(cursor.goto_first_child() || cursor.goto_next_sibling()) {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return out;
+                }
+            }
+        }
+        if value.kind_id() != array || value.named_child_count() < 20 {
+            continue;
+        }
+        let Some((name, value)) = value.parent().and_then(declaration) else {
+            continue;
+        };
+        let entries = children(value);
+        if !(20..=MAX_TABLE).contains(&entries.len()) {
+            continue;
+        }
+        let Some(f) = value
+            .parent()
+            .and_then(|n| n.parent())
+            .and_then(|n| n.parent())
+            .and_then(|n| n.parent())
+            .filter(|f| is_function(*f))
+        else {
+            continue;
+        };
+        let (Some(fn_name), Some(binding)) =
+            (function_name(f, source), f.child_by_field_name("name"))
+        else {
+            continue;
+        };
+        if !table_producer(f, name, source) {
+            continue;
+        }
+        let strings: Option<Vec<_>> = entries.iter().map(|e| raw_string(*e, source)).collect();
+        if let Some(strings) = strings
+            && strings.iter().map(String::len).sum::<usize>() <= MAX_SOURCE
+        {
+            let base64_strings = strings.iter().map(|s| base64_text(s)).collect();
+            out.push(Table {
+                binding: binding.start_byte(),
+                visible: visible_scope(f),
+                function: (f.start_byte(), f.end_byte()),
+                name: fn_name,
+                scope: scope(f),
+                strings,
+                base64_strings,
+            });
+        }
+    }
+}
 /// An additional source view of a JavaScript or TypeScript `source` (at
 /// most 4 MiB, parsed into `tree`) with constant calls through a recognized
 /// checksum-rotated string-table decoder replaced by their strings, when
@@ -1215,7 +1505,14 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         || !source.contains("parseInt")
         || !source.contains("push")
         || !source.contains("shift")
+        || !producer_text(source)
     {
+        return None;
+    }
+    // The table producer is the structural gate: everything after it costs
+    // as much as the parse, so ordinary sources stop here.
+    let tables = tables(tree.root_node(), source);
+    if tables.is_empty() || tables.len() > 8 {
         return None;
     }
     let all = nodes(tree.root_node())?;
@@ -1223,9 +1520,11 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         source,
         references: HashMap::new(),
         bindings: HashMap::new(),
-        tables: Vec::new(),
+        tables,
         objects: Vec::new(),
         proxies: Vec::new(),
+        proxy_names: HashMap::new(),
+        decoder_names: HashMap::new(),
         decoders: Vec::new(),
         active: 0,
         rotation: 0,
@@ -1246,12 +1545,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         if matches!(n.kind(), "variable_declarator" | "function_declaration")
             && let Some(name) = n.child_by_field_name("name")
         {
-            for binding in nodes(name)?.iter().filter(|b| {
-                matches!(
-                    b.kind(),
-                    "identifier" | "shorthand_property_identifier_pattern"
-                )
-            }) {
+            for binding in &pattern_bindings(name)? {
                 if let Some(name) = text(*binding, source) {
                     ctx.bindings
                         .entry(name.to_owned())
@@ -1268,12 +1562,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 .child_by_field_name("parameters")
                 .or_else(|| n.child_by_field_name("parameter"))
         {
-            for binding in nodes(parameters)?.iter().filter(|b| {
-                matches!(
-                    b.kind(),
-                    "identifier" | "shorthand_property_identifier_pattern"
-                )
-            }) {
+            for binding in &pattern_bindings(parameters)? {
                 if let Some(name) = text(*binding, source) {
                     ctx.bindings
                         .entry(name.to_owned())
@@ -1288,43 +1577,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     }
     for &n in &all {
         if let Some((name, value)) = declaration(n) {
-            if value.kind() == "array" {
-                let entries = children(value);
-                if !(20..=MAX_TABLE).contains(&entries.len()) {
-                    continue;
-                }
-                let Some(mut f) = n.parent() else {
-                    continue;
-                };
-                while !is_function(f) {
-                    let Some(p) = f.parent() else {
-                        break;
-                    };
-                    f = p;
-                }
-                let Some(fn_name) = function_name(f, source) else {
-                    continue;
-                };
-                if !table_producer(f, name, source) {
-                    continue;
-                }
-                let strings: Option<Vec<_>> =
-                    entries.iter().map(|e| raw_string(*e, source)).collect();
-                if let Some(strings) = strings
-                    && strings.iter().map(String::len).sum::<usize>() <= MAX_SOURCE
-                {
-                    let base64_strings = strings.iter().map(|s| base64_text(s)).collect();
-                    ctx.tables.push(Table {
-                        binding: f.child_by_field_name("name")?.start_byte(),
-                        visible: visible_scope(f),
-                        function: (f.start_byte(), f.end_byte()),
-                        name: fn_name,
-                        scope: scope(f),
-                        strings,
-                        base64_strings,
-                    });
-                }
-            } else if value.kind() == "object" {
+            if value.kind() == "object" {
                 let fields = children(value);
                 if fields.is_empty() || fields.len() > 512 {
                     continue;
@@ -1367,10 +1620,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     }
     ctx.objects
         .retain(|o| immutable_object(o, &ctx.references, &ctx.bindings, source));
-    if ctx.tables.len() > 8 || ctx.objects.len() > 4096 {
-        return None;
-    }
-    if ctx.tables.is_empty() {
+    if ctx.objects.len() > 4096 {
         return None;
     }
     for &f in all.iter().filter(|n| is_function(**n)) {
@@ -1411,6 +1661,10 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 })
             });
             if safe {
+                ctx.proxy_names
+                    .entry(name.clone())
+                    .or_default()
+                    .push(ctx.proxies.len());
                 ctx.proxies.push(Proxy {
                     binding: f.child_by_field_name("name")?.start_byte(),
                     visible: visible_scope(f),
@@ -1421,8 +1675,43 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 });
             }
         }
-        let (Some(index_name), &[adjust, read, lookup_statement, ref tail @ ..]) =
-            (parameters.first(), statements.as_slice())
+        // Flat readers adjust the index first; self-redefining readers read
+        // the table once and replace themselves with the adjusting reader.
+        let lazy = lazy_reader(&name, &parameters, &statements, source);
+        let (reader_parameters, read, reader_statements, self_write) = match &lazy {
+            Some((read, reader, write)) => (
+                reader
+                    .child_by_field_name("parameters")
+                    .map(children)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|p| {
+                        (p.kind() == "identifier")
+                            .then(|| text(p, source).map(str::to_owned))
+                            .flatten()
+                    })
+                    .collect(),
+                *read,
+                reader
+                    .child_by_field_name("body")
+                    .map(children)
+                    .unwrap_or_default(),
+                Some(*write),
+            ),
+            None => {
+                let Some((&adjust, rest)) = statements.split_first() else {
+                    continue;
+                };
+                let Some((&read, rest)) = rest.split_first() else {
+                    continue;
+                };
+                let mut flat = vec![adjust];
+                flat.extend_from_slice(rest);
+                (parameters.clone(), read, flat, None)
+            }
+        };
+        let (Some(index_name), &[adjust, lookup_statement, ref tail @ ..]) =
+            (reader_parameters.first(), reader_statements.as_slice())
         else {
             continue;
         };
@@ -1571,7 +1860,11 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                         .and_then(|right| ctx.eval(right, &HashMap::new(), 0))
                         .is_some_and(|v| (v.numeric() - 256.).abs() < f64::EPSILON)
             });
-        if !rc4 || parameters.len() >= 2 {
+        if !rc4 || reader_parameters.len() >= 2 {
+            ctx.decoder_names
+                .entry(name.clone())
+                .or_default()
+                .push(ctx.decoders.len());
             ctx.decoders.push(Decoder {
                 binding: f.child_by_field_name("name")?.start_byte(),
                 visible: visible_scope(f),
@@ -1584,30 +1877,49 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 plain,
                 alias_value: None,
                 available_at: 0,
+                self_write,
             });
         }
     }
-    ctx.proxies
-        .retain(|p| !identifier_writes(&all, &p.name, p.visible, source, p.binding, &ctx.bindings));
-    ctx.decoders
-        .retain(|d| !identifier_writes(&all, &d.name, d.visible, source, d.binding, &ctx.bindings));
+    let writes = write_nodes(&all, source)?;
+    ctx.proxies.retain(|p| {
+        !identifier_writes(&writes, &p.name, p.visible, p.binding, &ctx.bindings, None)
+    });
+    ctx.decoders.retain(|d| {
+        !identifier_writes(
+            &writes,
+            &d.name,
+            d.visible,
+            d.binding,
+            &ctx.bindings,
+            d.self_write,
+        )
+    });
     if ctx.decoders.len() > 8 || ctx.proxies.len() > 4096 {
         return None;
     }
-    // Follow immutable, lexical aliases only. Each alias is audited below as
-    // another decoder: passing it to unknown code is still an escape.
+    ctx.index();
+    // Follow `const` and never-written `var` aliases, each from its own
+    // declaration on. Each alias is audited below as another decoder: passing
+    // it to unknown code is still an escape.
+    let mut declared: std::collections::HashSet<usize> =
+        ctx.decoders.iter().map(|d| d.binding).collect();
+    let candidates: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|n| declaration(*n).is_some_and(|(_, value)| value.kind() == "identifier"))
+        .collect();
     for _ in 0..8 {
         let mut changed = false;
-        for &node in &all {
+        for &node in &candidates {
             let Some((name, value)) = declaration(node) else {
                 continue;
             };
-            if value.kind() != "identifier"
-                || !node.parent().is_some_and(|p| {
-                    p.kind() == "lexical_declaration"
-                        && text(p, source).is_some_and(|s| s.trim_start().starts_with("const "))
-                })
-                || ctx.decoders.iter().any(|d| d.binding == name.start_byte())
+            if !node.parent().is_some_and(|p| {
+                p.kind() == "variable_declaration"
+                    || (p.kind() == "lexical_declaration"
+                        && text(p, source).is_some_and(|s| s.trim_start().starts_with("const ")))
+            }) || declared.contains(&name.start_byte())
             {
                 continue;
             }
@@ -1630,17 +1942,23 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 alias.visible = visible_scope(node);
                 alias.alias_value = Some((value.start_byte(), value.end_byte()));
                 alias.available_at = node.end_byte();
+                alias.self_write = None;
                 if !identifier_writes(
-                    &all,
+                    &writes,
                     &alias.name,
                     alias.visible,
-                    source,
                     alias.binding,
                     &ctx.bindings,
+                    None,
                 ) {
+                    declared.insert(alias.binding);
+                    ctx.decoder_names
+                        .entry(alias.name.clone())
+                        .or_default()
+                        .push(ctx.decoders.len());
                     ctx.decoders.push(alias);
                     changed = true;
-                    if ctx.decoders.len() > 64 {
+                    if ctx.decoders.len() > MAX_DECODERS {
                         return None;
                     }
                 }
@@ -1651,11 +1969,16 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         }
     }
     let mut attempts = 0;
+    // Aliases share their decoder's table: try each table once.
+    let mut tried = std::collections::HashSet::new();
     for active in 0..ctx.decoders.len() {
         ctx.active = active;
         let Some(table_index) = ctx.decoders.get(active).map(|d| d.table) else {
             continue;
         };
+        if !tried.insert(table_index) {
+            continue;
+        }
         let Some(table_name) = ctx.tables.get(table_index).map(|t| t.name.clone()) else {
             continue;
         };
@@ -1785,6 +2108,8 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                         .eval(checksum, &HashMap::new(), 0)
                         .is_some_and(|v| (v.numeric() - target).abs() < 0.000001)
                     {
+                        // The proof spent its own budget; rendering gets one.
+                        ctx.fuel.set(MAX_FUEL);
                         add_literal_objects(&mut ctx, &all);
                         let mut replacements = Vec::new();
                         let mut end = 0;
