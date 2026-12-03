@@ -262,11 +262,28 @@ fn ignores_sources_without_the_runtime_or_readable_output() {
         "var y = 'hello world';\n".repeat(100)
     );
     assert_eq!(recover(library.as_bytes()), None);
-    // The runtime markers absent: nothing is lexed at all.
+    // Neither the runtime's mask nor an alphabet literal: nothing is lexed.
     let alphabet = shuffled_alphabet(1);
-    let plain = concealed(&alphabet).replace("8191", "8190");
+    let literal = serde_json::to_string(&alphabet).unwrap();
+    let plain = concealed(&alphabet)
+        .replace("8191", "8190")
+        .replace(&literal, "\"\"");
     assert_eq!(recover(plain.as_bytes()), None);
     assert_eq!(recover(b"short"), None);
+}
+
+#[test]
+fn recovers_a_decoder_that_hides_its_mask() {
+    // The `8191` mask computed at run time: the alphabet literal alone
+    // marks the runtime.
+    let alphabet = shuffled_alphabet(1);
+    let hidden = concealed(&alphabet).replace("8191", "(8192-1)");
+    let found = recover(hidden.as_bytes()).expect("alphabet literal recognised");
+    assert_eq!(found.decoded, SECRETS.len());
+    for secret in SECRETS {
+        let quoted = serde_json::to_string(secret).unwrap();
+        assert!(found.source.contains(&quoted), "missing {quoted}");
+    }
 }
 
 #[test]
@@ -349,7 +366,7 @@ fn diagnose() {
             .iter()
             .map(|t| (t.end - t.start, t.start, t.kind))
             .collect();
-        big.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        big.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
         println!("largest tokens {:?}", &big[..big.len().min(5)]);
     }
     println!("{}", reduce::describe(text));
@@ -362,6 +379,23 @@ fn diagnose() {
             .map(|r| (r.source.len(), r.decoded, r.strings.len())),
         start.elapsed()
     );
+    let lits = literals(text);
+    let pieces: Vec<(String, bool)> = lits.iter().map(|l| (l.clone(), false)).collect();
+    let alpha = alphabets(&pieces);
+    println!("literals {} alphabets {}", lits.len(), alpha.len());
+    if let Some(a) = alpha.first() {
+        let mut work = usize::MAX;
+        let n = pieces
+            .iter()
+            .filter(|(p, _)| decode_any(p, std::slice::from_ref(a), &mut work).is_some())
+            .count();
+        println!("decodable under first alphabet: {n}");
+    }
+    for (piece, decoded) in &pieces {
+        if piece.len() > 100_000 {
+            println!("long literal {} decoded={decoded} program={}", piece.len(), looks_like_program(piece));
+        }
+    }
     let found = recover(&data);
     println!(
         "recover: {:?}",

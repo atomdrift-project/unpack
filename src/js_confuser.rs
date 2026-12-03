@@ -12,12 +12,12 @@
 //! resolved, so the strings come out in source order, not in use order.
 //!
 //! Where the decoder, its tables and its accessors can be told apart by
-//! shape, [`reduce`] also rewrites the program with every constant accessor
-//! call replaced by the string it returns, so the result reads as code; see
-//! that module. [`function_bodies`] recovers programs hidden in a constant
-//! `Function("…")` body, and [`layers`] stacks all of these with the
-//! obfuscator.io table reduction, so a program wrapped in several of them
-//! comes out in full.
+//! shape, the `reduce` module also rewrites the program with every
+//! constant accessor call replaced by the string it returns, so the result
+//! reads as code. [`function_bodies`] recovers programs hidden in a
+//! constant `Function("…")` body, and [`layers`] stacks all of these with
+//! the obfuscator.io table reduction, so a program wrapped in several of
+//! them comes out in full.
 use memchr::memmem;
 use std::collections::{HashSet, VecDeque};
 
@@ -48,7 +48,7 @@ const MAX_PROGRAMS: usize = 8;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Recovered {
     /// The program with its concealed constants put back, when they could
-    /// be (see [`reduce`]), followed by a JavaScript array literal of the
+    /// be (see the `reduce` module), followed by a JavaScript array literal of the
     /// recovered strings, one per line.
     pub source: String,
     /// How many strings came from a basE91 alphabet or an LZString or LZW
@@ -68,12 +68,17 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     let lz = memmem::find(source, b"decompressFromUTF16").is_some();
     let base91 = has_base91_runtime(source);
     let lzw = has_lzw_runtime(source);
-    if !lz && !base91 && !lzw {
+    if !lz && !base91 && !lzw && !has_alphabet_literal(source) {
         return None;
     }
     let source = std::str::from_utf8(source).ok()?;
     let reduction = reduce::reduce(source);
-    let literals = literals(source);
+    // The tokenizer knows regular expressions and templates, so a quote in
+    // one cannot shift every literal after it; the plain scan is the
+    // fallback for a source that does not tokenize.
+    let mut literals =
+        lex::string_literals(source, reduce::MAX_TOKENS).unwrap_or_else(|| literals(source));
+    literals.truncate(MAX_LITERALS);
     let mut pieces: Vec<(String, bool)> = Vec::with_capacity(literals.len());
     let mut lz_budget = MAX_LZ_OUTPUT;
     for literal in literals {
@@ -136,6 +141,55 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         decoded,
         programs,
     })
+}
+
+/// A string literal of 91 distinct printable characters: a basE91 alphabet
+/// whose decoder hides its `8191` mask behind arithmetic. Each quote is
+/// matched once, so the scan is linear.
+fn has_alphabet_literal(source: &[u8]) -> bool {
+    const MAX_RAW: usize = BASE91_LEN * 6 + 2;
+    let mut i = 0;
+    while let Some(n) = source
+        .get(i..)
+        .and_then(|rest| memchr::memchr3(b'"', b'\'', b'`', rest))
+    {
+        let start = i + n;
+        let quote = source.get(start).copied().unwrap_or(b'"');
+        let end = if quote == b'`' {
+            // Skip a template whole, so its quotes do not pair with others.
+            template_close(source, start + 1)
+        } else {
+            lex::string_end(source, start, quote)
+        };
+        let Some(end) = end else {
+            i = start + 1;
+            continue;
+        };
+        let raw = end - start - 2;
+        if quote != b'`'
+            && (BASE91_LEN..=MAX_RAW).contains(&raw)
+            && let Some(body) = source.get(start + 1..end - 1)
+            && let Ok(body) = std::str::from_utf8(body)
+            && alphabet(&crate::script::decode_escapes(body)).is_some()
+        {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
+/// The index after the backtick closing a template body that starts at `i`.
+fn template_close(source: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let n = memchr::memchr2(b'`', b'\\', source.get(i..)?)?;
+        i += n;
+        if source.get(i) == Some(&b'\\') {
+            i += 2;
+        } else {
+            return Some(i + 1);
+        }
+    }
 }
 
 /// js-confuser's LZW String Compression runtime ends its decompressor with
@@ -206,7 +260,7 @@ const MAX_LAYER_BYTES: usize = 96 * 1024 * 1024;
 /// in turn to each other's output: a `Function` body is unwrapped, an
 /// obfuscator.io table reduced, js-confuser constants put back, and a
 /// program found among the decoded strings recovered again, up to
-/// [`MAX_DEPTH`] layers deep. `string_table` is the caller's own
+/// four layers deep. `string_table` is the caller's own
 /// [`crate::js_string_table::decode`] of `source`, if it made one: it is
 /// not reported again, only built on.
 pub fn layers(source: &str, string_table: Option<&str>) -> Vec<Layer> {

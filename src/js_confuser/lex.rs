@@ -266,12 +266,10 @@ fn template_end(bytes: &[u8], mut j: usize) -> Option<(usize, bool)> {
 fn number_end(bytes: &[u8], mut j: usize) -> usize {
     let hex = bytes.get(j) == Some(&b'0') && matches!(bytes.get(j + 1), Some(b'x' | b'X'));
     while let Some(&b) = bytes.get(j) {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
-            j += 1;
-        } else if !hex
+        let exponent_sign = !hex
             && matches!(b, b'+' | b'-')
-            && matches!(bytes.get(j.wrapping_sub(1)), Some(b'e' | b'E'))
-        {
+            && matches!(bytes.get(j.wrapping_sub(1)), Some(b'e' | b'E'));
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || exponent_sign {
             j += 1;
         } else {
             break;
@@ -316,4 +314,15 @@ fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
         j += 1;
     }
     Some(j)
+}
+
+/// The value of every string literal in `source`, in order, or `None` when
+/// it does not tokenize.
+pub(super) fn string_literals(source: &str, max_tokens: usize) -> Option<Vec<String>> {
+    let lexed = lex(source, max_tokens)?;
+    Some(
+        (0..lexed.tokens.len())
+            .filter_map(|i| lexed.string(i))
+            .collect(),
+    )
 }

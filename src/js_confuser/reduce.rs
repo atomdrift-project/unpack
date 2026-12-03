@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Most tokens lexed; 12 MiB of minified output is ~3.5M.
-const MAX_TOKENS: usize = 8_000_000;
+pub(super) const MAX_TOKENS: usize = 8_000_000;
 /// Deepest scope chain followed.
 const MAX_SCOPE_DEPTH: usize = 4096;
 /// Largest function body (in tokens) the interpreter will run.
@@ -170,14 +170,15 @@ fn f64_index(n: f64) -> Option<usize> {
 /// JavaScript `ToInt32`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "the value is reduced modulo 2^32 first"
+    clippy::cast_sign_loss,
+    reason = "the value is reduced modulo 2^32 first, so it is non-negative and fits"
 )]
 fn to_i32(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
     let m = n.trunc().rem_euclid(4_294_967_296.0);
-    (m as i64 as u32).cast_signed()
+    (m as u32).cast_signed()
 }
 
 fn to_u32(n: f64) -> u32 {
@@ -767,7 +768,9 @@ impl<'a> Program<'a> {
     fn find_natives(&mut self) {
         let mut found = Vec::new();
         for (&binding, &def) in &self.functions {
-            let f = &self.defs[def];
+            let Some(f) = self.defs.get(def) else {
+                continue;
+            };
             let (start, end) = f.body;
             if end - start > 400 {
                 continue;
@@ -943,13 +946,19 @@ impl<'a> Program<'a> {
         if self.lexed.is(start, "[") {
             return self.lexed.partner(start) == Some(end - 1) && end - start > 2;
         }
-        if self.lexed.kind(start) == Some(Kind::Ident) && self.lexed.is(start + 1, "(") {
+        let called = self.lexed.is(start + 1, "(")
+            || (self.lexed.is(start + 1, "[")
+                && self.lexed.string(start + 2).as_deref() == Some("call")
+                && self.lexed.is(start + 3, "]"))
+            || (self.lexed.is(start + 1, ".") && self.lexed.is_word(start + 2, "call"));
+        if self.lexed.kind(start) == Some(Kind::Ident) && called {
             let binding = self.resolve(self.word(start), start);
             if matches!(self.natives.get(&binding), Some(Callee::Rotate))
                 || self
                     .functions
                     .get(&binding)
-                    .is_some_and(|&d| self.defs[d].params.is_empty())
+                    .and_then(|&d| self.defs.get(d))
+                    .is_some_and(|f| f.params.is_empty())
             {
                 return true;
             }
@@ -998,7 +1007,7 @@ impl<'a> Program<'a> {
                 && self.lexed.is(i + 3, "]")
                 && let Some(&t) = self.tables.get(&self.resolve(self.word(i), i))
                 && let Some(index) = parse_number(self.word(i + 2)).and_then(f64_index)
-                && let Some(Value::Str(s)) = self.table_values[t].get(index)
+                && let Some(Value::Str(s)) = self.table_values.get(t).and_then(|v| v.get(index))
                 && let Some(alphabet) = alphabet_index(s)
             {
                 found.push((i, alphabet));
@@ -1289,7 +1298,7 @@ impl<'p, 'a> Run<'p, 'a> {
             if self.site_decodes > 0 {
                 self.decoded += 1;
                 self.record(s);
-            } else if table {
+            } else {
                 self.table_strings += 1;
             }
         }
@@ -1297,9 +1306,12 @@ impl<'p, 'a> Run<'p, 'a> {
     }
 
     fn callable(&self, def: usize) -> bool {
-        let f = &self.p.defs[def];
-        f.body.1 - f.body.0 <= self.body_limit
-            && !(self.failures[def] >= MAX_FAILURES && self.successes[def] == 0)
+        let Some(f) = self.p.defs.get(def) else {
+            return false;
+        };
+        let failures = self.failures.get(def).copied().unwrap_or(0);
+        let successes = self.successes.get(def).copied().unwrap_or(0);
+        f.body.1 - f.body.0 <= self.body_limit && !(failures >= MAX_FAILURES && successes == 0)
     }
 
     /// Evaluate the site at `i` (`T[...]` or `F(...)`) at top level.
@@ -1362,10 +1374,10 @@ impl<'p, 'a> Run<'p, 'a> {
                         let current = if op == "=" {
                             rhs
                         } else {
-                            let old = self.read_place(frame, &place)?;
+                            let old = Self::read_place(frame, &place)?;
                             arith(op.trim_end_matches('='), &old, &rhs)?
                         };
-                        self.write_place(frame, &place, current.clone())?;
+                        Self::write_place(frame, &place, current.clone())?;
                         value = current;
                     } else {
                         value = Value::Opaque;
@@ -1501,6 +1513,14 @@ impl<'p, 'a> Run<'p, 'a> {
                     continue;
                 }
                 let key = key.text()?;
+                if let Value::Func(callee) = value
+                    && key == "call"
+                    && lx.is(i, "(")
+                {
+                    (value, i) = self.call_method(frame, callee, i)?;
+                    place = Place::None;
+                    continue;
+                }
                 (value, place) = member(&value, &key)?;
             } else if lx.is(i, ".") && lx.kind(i + 1) == Some(Kind::Ident) {
                 let key = lx.text(i + 1);
@@ -1510,6 +1530,14 @@ impl<'p, 'a> Run<'p, 'a> {
                     continue;
                 }
                 table.take().map_or(Some(()), |_| None)?;
+                if let Value::Func(callee) = value
+                    && key == "call"
+                    && lx.is(i, "(")
+                {
+                    (value, i) = self.call_method(frame, callee, i)?;
+                    place = Place::None;
+                    continue;
+                }
                 if key == "decompressFromUTF16" && lx.is(i, "(") {
                     value = Value::Func(Callee::LzString);
                     place = Place::None;
@@ -1620,6 +1648,8 @@ impl<'p, 'a> Run<'p, 'a> {
                 "null" => Some((Value::Null, i + 1, Place::None, None)),
                 "undefined" => Some((Value::Undefined, i + 1, Place::None, None)),
                 "NaN" => Some((Value::Num(f64::NAN), i + 1, Place::None, None)),
+                // Only ever passed along (`f.call(this)`), never read.
+                "this" => Some((Value::Opaque, i + 1, Place::None, None)),
                 "Infinity" => Some((Value::Num(f64::INFINITY), i + 1, Place::None, None)),
                 "function" => {
                     // A function expression is a value the interpreter
@@ -1729,7 +1759,35 @@ impl<'p, 'a> Run<'p, 'a> {
         None
     }
 
-    fn read_place(&self, frame: &Frame<'a>, place: &Place<'a>) -> Option<Value> {
+    /// `f.call(thisArg, ...args)` with the argument list at `open`: the
+    /// receiver is dropped, since nothing the interpreter runs reads it.
+    fn call_method(
+        &mut self,
+        frame: &mut Frame<'a>,
+        callee: Callee,
+        open: usize,
+    ) -> Option<(Value, usize)> {
+        let lx = self.lx();
+        let close = lx.partner(open)?;
+        let mut args = Vec::new();
+        let mut j = open + 1;
+        while j < close {
+            let (arg, next, _) = self.expr(frame, j, close, 2, true)?;
+            args.push(arg);
+            j = next;
+            if lx.is(j, ",") {
+                j += 1;
+            } else if j != close {
+                return None;
+            }
+        }
+        if !args.is_empty() {
+            args.remove(0);
+        }
+        Some((self.call(callee, args)?, close + 1))
+    }
+
+    fn read_place(frame: &Frame<'a>, place: &Place<'a>) -> Option<Value> {
         match place {
             Place::None => None,
             Place::Local(name) => frame.locals.get(name).cloned(),
@@ -1737,7 +1795,7 @@ impl<'p, 'a> Run<'p, 'a> {
         }
     }
 
-    fn write_place(&self, frame: &mut Frame<'a>, place: &Place<'a>, value: Value) -> Option<()> {
+    fn write_place(frame: &mut Frame<'a>, place: &Place<'a>, value: Value) -> Option<()> {
         match place {
             Place::None => None,
             Place::Local(name) => {
@@ -1798,9 +1856,13 @@ impl<'p, 'a> Run<'p, 'a> {
                 self.depth += 1;
                 let result = self.run_function(def, args);
                 self.depth -= 1;
-                match &result {
-                    Some(_) => self.successes[def] += 1,
-                    None => self.failures[def] += 1,
+                let counter = if result.is_some() {
+                    self.successes.get_mut(def)
+                } else {
+                    self.failures.get_mut(def)
+                };
+                if let Some(n) = counter {
+                    *n += 1;
                 }
                 result
             }
@@ -1869,9 +1931,17 @@ impl<'p, 'a> Run<'p, 'a> {
                     let name = lx.text(j);
                     j += 1;
                     let value = if lx.is(j, "=") {
-                        let (v, next, _) = self.expr(frame, j + 1, end, 2, true)?;
-                        j = next;
-                        v
+                        // An initializer the interpreter cannot evaluate
+                        // (an obfuscator.io decoder alias, say) leaves the
+                        // variable opaque: reading it fails, ignoring it
+                        // does not.
+                        if let Some((v, next, _)) = self.expr(frame, j + 1, end, 2, true) {
+                            j = next;
+                            v
+                        } else {
+                            j = self.p.expression_end(j + 1, end);
+                            Value::Opaque
+                        }
                     } else {
                         frame.locals.get(name).cloned().unwrap_or(Value::Undefined)
                     };
