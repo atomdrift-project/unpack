@@ -1,11 +1,27 @@
 //! Recover constant encoded values actually passed to an explicit POSIX shell.
 //! This reduces a small expression grammar over the shared source AST; no Python
 //! interpreter, import, callback, command, or network operation is evaluated.
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 200_000;
 const MAX_VALUE: usize = 1024 * 1024;
+/// Names that reach a global, builtin or module namespace without a binding
+/// this subset can see.
+const DYNAMIC: &[&str] = &[
+    "__import__",
+    "builtins",
+    "__builtins__",
+    "modules",
+    "import_module",
+    "__dict__",
+    "__globals__",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+];
 
 /// A shell command a Python script decodes from constants and runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +49,15 @@ struct Constant {
 struct Context<'a, 'tree> {
     source: &'a str,
     nodes: Vec<Node<'tree>>,
-    bindings: std::collections::HashMap<String, Vec<Node<'tree>>>,
+    bindings: HashMap<String, Vec<Node<'tree>>>,
+    /// Each node's parent, innermost scope and next statement, read once:
+    /// `Node::parent` and the sibling walks descend from the root on every
+    /// call, which costs the tree's depth each time.
+    parents: HashMap<usize, Node<'tree>>,
+    scopes: HashMap<usize, usize>,
+    next: HashMap<usize, Node<'tree>>,
+    /// Whether each (name, module) is used only through its reviewed calls.
+    reviewed: HashMap<(String, &'static str), bool>,
     fuel: usize,
 }
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -54,21 +78,39 @@ fn bounded_nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
     }
     Some(nodes)
 }
-fn scope(mut node: Node<'_>) -> Option<Node<'_>> {
-    while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "function_definition" | "class_definition" | "module" | "lambda"
-        ) {
-            return Some(parent);
-        }
-        node = parent;
-    }
-    None
-}
-impl<'tree> Context<'_, 'tree> {
-    fn text(&self, node: Node<'_>) -> Option<&str> {
+impl<'a, 'tree> Context<'a, 'tree> {
+    fn text(&self, node: Node<'_>) -> Option<&'a str> {
         self.source.get(node.byte_range())
+    }
+    /// Fill `parents`, `scopes` and `next` from the parent-first node list.
+    fn index_tree(&mut self) {
+        for &node in &self.nodes {
+            let scope = if matches!(
+                node.kind(),
+                "function_definition" | "class_definition" | "module" | "lambda"
+            ) {
+                Some(node.id())
+            } else {
+                self.scopes.get(&node.id()).copied()
+            };
+            let children = children(node);
+            for (index, &child) in children.iter().enumerate() {
+                self.parents.insert(child.id(), node);
+                if let Some(scope) = scope {
+                    self.scopes.insert(child.id(), scope);
+                }
+                if let Some(&next) = children.get(index + 1) {
+                    self.next.insert(child.id(), next);
+                }
+            }
+        }
+    }
+    fn parent(&self, node: Node<'_>) -> Option<Node<'tree>> {
+        self.parents.get(&node.id()).copied()
+    }
+    /// The innermost function, class, lambda or module around `node`.
+    fn scope(&self, node: Node<'_>) -> Option<usize> {
+        self.scopes.get(&node.id()).copied()
     }
     fn import_name(&self, node: Node<'_>) -> Option<String> {
         if node.kind() == "aliased_import" {
@@ -83,13 +125,19 @@ impl<'tree> Context<'_, 'tree> {
     // Deliberately reject duplicate bindings even in separate functions. This
     // subset does not try to resolve dynamic namespaces, global/nonlocal writes,
     // parameter shadows, destructuring, imports or assignment through attributes.
-    fn index_bindings(&mut self) {
+    // Binding targets nest (a default value holds a lambda with its own
+    // parameters), so the identifiers read from them share one budget.
+    fn index_bindings(&mut self) -> Option<()> {
+        let mut budget = MAX_NODES;
         for node in &self.nodes {
             let field = match node.kind() {
-                "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
-                    Some("left")
-                }
+                "assignment"
+                | "augmented_assignment"
+                | "for_statement"
+                | "for_in_clause"
+                | "type_alias_statement" => Some("left"),
                 "named_expression" | "function_definition" | "class_definition" => Some("name"),
+                "except_clause" => Some("alias"),
                 _ => None,
             };
             let target = field.and_then(|f| node.child_by_field_name(f)).or_else(|| {
@@ -101,13 +149,15 @@ impl<'tree> Context<'_, 'tree> {
                         | "as_pattern"
                         | "global_statement"
                         | "nonlocal_statement"
+                        | "case_pattern"
+                        | "type_parameter"
                 )
                 .then_some(*node)
             });
             let mut names = Vec::new();
-            if let Some(target) = target
-                && let Some(nodes) = bounded_nodes(target)
-            {
+            if let Some(target) = target {
+                let nodes = bounded_nodes(target)?;
+                budget = budget.checked_sub(nodes.len())?;
                 for n in nodes.iter().filter(|n| n.kind() == "identifier") {
                     if let Some(name) = self.text(*n) {
                         names.push(name.to_owned());
@@ -127,21 +177,46 @@ impl<'tree> Context<'_, 'tree> {
                 self.bindings.entry(name).or_default().push(*node);
             }
         }
+        Some(())
     }
     fn bindings(&self, name: &str) -> &[Node<'tree>] {
         self.bindings.get(name).map_or(&[], Vec::as_slice)
     }
-    fn module(&self, identifier: Node<'_>, expected: &str) -> bool {
+    fn module(&mut self, identifier: Node<'_>, expected: &'static str) -> bool {
         let Some(name) = self.text(identifier) else {
             return false;
         };
         let bindings = self.bindings(name);
-        let [import] = bindings else { return false };
-        if self.nodes.iter().copied().any(|n| {
+        let &[import] = bindings else { return false };
+        let key = (name.to_owned(), expected);
+        let reviewed = match self.reviewed.get(&key) {
+            Some(&reviewed) => reviewed,
+            None => {
+                let reviewed = self.only_reviewed_calls(name, import, expected);
+                self.reviewed.insert(key, reviewed);
+                reviewed
+            }
+        };
+        reviewed
+            && import.kind() == "import_statement"
+            && self.parent(import).is_some_and(|p| p.kind() == "module")
+            && import.start_byte() < identifier.start_byte()
+            && children(import).into_iter().any(|n| {
+                self.import_name(n).as_deref() == Some(name)
+                    && (self.text(n) == Some(expected)
+                        || n.child_by_field_name("name").and_then(|n| self.text(n))
+                            == Some(expected))
+            })
+    }
+    /// Whether `name`, outside its `import`, appears only as the object of a
+    /// reviewed call on the `expected` module. Cached per name: each call of
+    /// [`Self::module`] would otherwise scan every node again.
+    fn only_reviewed_calls(&self, name: &str, import: Node<'_>, expected: &str) -> bool {
+        !self.nodes.iter().copied().any(|n| {
             n.kind() == "identifier"
                 && self.text(n) == Some(name)
                 && !(n.start_byte() >= import.start_byte() && n.end_byte() <= import.end_byte())
-                && !n.parent().is_some_and(|attribute| {
+                && !self.parent(n).is_some_and(|attribute| {
                     attribute.kind() == "attribute"
                         && attribute.child_by_field_name("object") == Some(n)
                         && attribute
@@ -157,23 +232,12 @@ impl<'tree> Context<'_, 'tree> {
                                     )
                                 }
                             })
-                        && attribute.parent().is_some_and(|call| {
+                        && self.parent(attribute).is_some_and(|call| {
                             call.kind() == "call"
                                 && call.child_by_field_name("function") == Some(attribute)
                         })
                 })
-        }) {
-            return false;
-        }
-        import.kind() == "import_statement"
-            && import.parent().is_some_and(|p| p.kind() == "module")
-            && import.start_byte() < identifier.start_byte()
-            && children(*import).into_iter().any(|n| {
-                self.import_name(n).as_deref() == Some(name)
-                    && (self.text(n) == Some(expected)
-                        || n.child_by_field_name("name").and_then(|n| self.text(n))
-                            == Some(expected))
-            })
+        })
     }
     fn assignment(&self, reference: Node<'tree>) -> Option<Node<'tree>> {
         let bindings = self.bindings(self.text(reference)?);
@@ -184,27 +248,21 @@ impl<'tree> Context<'_, 'tree> {
         {
             return None;
         }
-        let statement = assignment.parent()?;
+        let statement = self.parent(*assignment)?;
         if statement.kind() != "expression_statement" {
             return None;
         }
-        if statement.parent()?.kind() == "module" {
+        if self.parent(statement)?.kind() == "module" {
             return assignment.child_by_field_name("right");
         }
-        if scope(*assignment) != scope(reference) {
+        if self.scope(*assignment) != self.scope(reference) {
             return None;
         }
         // A local value is established by the immediately preceding statement
-        // in this same block, rather than a branch elsewhere in the function.
-        let mut use_statement = reference;
-        while use_statement.parent()? != statement.parent()? {
-            use_statement = use_statement.parent()?;
-        }
-        let mut next = statement.next_named_sibling()?;
-        while next.kind() == "comment" {
-            next = next.next_named_sibling()?;
-        }
-        (next == use_statement)
+        // in this same block, rather than a branch elsewhere in the function:
+        // the reference lies within the statement that follows it.
+        let next = self.next.get(&statement.id())?;
+        (next.start_byte() <= reference.start_byte() && reference.end_byte() <= next.end_byte())
             .then(|| assignment.child_by_field_name("right"))
             .flatten()
     }
@@ -432,12 +490,53 @@ impl<'tree> Context<'_, 'tree> {
     }
 }
 
+/// Whether [`decode`] could find a command in `source`: every command
+/// decodes with `b32decode` and runs through `subprocess`, and both modules
+/// are named literally in a top-level `import`. A caller can then skip
+/// parsing a source it would reject, such as a documentation index that
+/// mentions all three words.
+pub(crate) fn worth_parsing(source: &str) -> bool {
+    source.len() <= MAX_SOURCE
+        && source.contains("b32decode")
+        && imported(source, "base64")
+        && imported(source, "subprocess")
+}
+
+/// Whether `module` appears where an `import a, b` statement can name it:
+/// after the keyword `import` or a comma, and before the end of the line, a
+/// comma, `;`, a comment or `as`, with only white space or line
+/// continuations between.
+fn imported(source: &str, module: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let bytes = source.as_bytes();
+    memchr::memmem::find_iter(bytes, module).any(|at| {
+        let mut before = bytes.get(..at).unwrap_or_default().trim_ascii_end();
+        while let Some(rest) = before.strip_suffix(b"\\") {
+            before = rest.trim_ascii_end();
+        }
+        let after = bytes.get(at + module.len()..).unwrap_or_default();
+        let blank = after
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c'))
+            .count();
+        let rest = after.get(blank..).unwrap_or_default();
+        let ends = after.first().is_none_or(|&b| !word(b))
+            && (rest.first().is_none_or(|b| b"\r\n,;#\\".contains(b))
+                || blank > 0 && rest.starts_with(b"as"));
+        let starts = before.ends_with(b",")
+            || before
+                .strip_suffix(b"import")
+                .is_some_and(|head| head.last().is_none_or(|&b| !word(b)));
+        starts && ends
+    })
+}
+
 /// Shell commands a Python `source` (at most 4 MiB, parsed into `tree`)
 /// decodes from constants with `base64.b32decode` and friends and passes to
 /// an explicit `/bin/sh -c`. At most 32.
 #[must_use]
 pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
-    if source.len() > MAX_SOURCE || !source.contains("b32decode") || tree.root_node().has_error() {
+    if !worth_parsing(source) || tree.root_node().has_error() {
         return vec![];
     }
     let Some(nodes) = bounded_nodes(tree.root_node()) else {
@@ -445,6 +544,10 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
     };
     if nodes.iter().any(|n| {
         n.kind() == "wildcard_import"
+            || n.kind() == "identifier"
+                && source
+                    .get(n.byte_range())
+                    .is_some_and(|name| DYNAMIC.contains(&name))
             || n.kind() == "call"
                 && n.child_by_field_name("function").is_some_and(|f| {
                     f.kind() == "identifier"
@@ -463,10 +566,17 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
     let mut context = Context {
         source,
         nodes,
-        bindings: std::collections::HashMap::new(),
+        bindings: HashMap::new(),
+        parents: HashMap::new(),
+        scopes: HashMap::new(),
+        next: HashMap::new(),
+        reviewed: HashMap::new(),
         fuel: 4096,
     };
-    context.index_bindings();
+    context.index_tree();
+    if context.index_bindings().is_none() {
+        return vec![];
+    }
     let mut out = Vec::new();
     let mut size = 0usize;
     for call in calls {
@@ -507,6 +617,26 @@ mod tests {
     }
     fn run(source: &str) -> Vec<Command> {
         crate::script::python(source).map_or_else(Vec::new, |tree| decode(source, &tree))
+    }
+    #[test]
+    fn worth_parsing_needs_both_modules_imported() {
+        for source in [
+            "import base64\nimport subprocess\nbase64.b32decode",
+            "import base64  \r\nimport subprocess # run\nb32decode",
+            "import base64;import subprocess\nb32decode",
+            "import os, base64,subprocess\nb32decode",
+            "import \\\n  \\\n  base64\nimport\tsubprocess as p\nb32decode",
+        ] {
+            assert!(worth_parsing(source), "{source}");
+        }
+        for source in [
+            r#"Search.setIndex({"base64":[1],"subprocess":[2],"b32decode":[3]})"#,
+            "Search.setIndex({terms:{a:[1],base64:[2],subprocess:[3],b32decode:[4]}})",
+            "myimport base64\nimport subprocess\nb32decode",
+            "import base64\nimport subprocess",
+        ] {
+            assert!(!worth_parsing(source), "{source}");
+        }
     }
     #[test]
     fn recovers_bound_shell_argument_and_exact_carrier_offset() {
@@ -616,5 +746,32 @@ mod tests {
             .replace("import base64\n", "import base64\nENCODING = 'ascii'\n")
             .replace("decode('ascii')", "decode(ENCODING)");
         assert!(run(&source).is_empty());
+    }
+    #[test]
+    fn rejects_handler_bindings_and_module_injection() {
+        for source in [
+            fixture() + "\ntry:\n    pass\nexcept E as DATA:\n    pass\n",
+            fixture().replace(
+                "import base64\n",
+                "import sys\nsys.modules['base64'] = fake\nimport base64\n",
+            ),
+        ] {
+            assert!(run(&source).is_empty(), "{source}");
+        }
+    }
+    #[test]
+    fn many_calls_in_a_deep_tree_cost_linear_work() {
+        // Each call rescanned every node, through `Node::parent` walks.
+        let source = format!(
+            "{}y = {}1{}\n{}",
+            fixture(),
+            "(".repeat(20_000),
+            ")".repeat(20_000),
+            "subprocess.run(x)\n".repeat(4000)
+        );
+        let start = std::time::Instant::now();
+        let output = run(&source);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(output.iter().all(|c| c.text == COMMAND));
     }
 }

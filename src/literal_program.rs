@@ -115,10 +115,12 @@ pub fn decode(source: &str) -> Vec<Layer> {
             } else {
                 &STANDARD_NO_PAD
             };
+            // `atob` yields one character per byte (Latin-1), not UTF-8: that
+            // string is what the sink runs.
             if let Some(text) = decoder
                 .decode(input)
                 .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|bytes| bytes.into_iter().map(char::from).collect::<String>())
                 && !text.contains('\0')
             {
                 push(
@@ -148,7 +150,7 @@ pub fn decode(source: &str) -> Vec<Layer> {
             }
         }
     }
-    if (source.contains("[char]") || source.to_ascii_lowercase().contains("[char]"))
+    if crate::powershell_payloads::contains_ignore_ascii_case(source.as_bytes(), b"[char]")
         && let Some(ps_recipe) = PS_RECIPE.as_ref()
     {
         for cap in ps_recipe.captures_iter(source).take(64) {
@@ -176,6 +178,11 @@ fn js_table(mut tail: &str, name: &str, budget: usize) -> Option<String> {
             return None;
         }
         let key: String = serde_json::from_str(cap.get(2)?.as_str()).ok()?;
+        // Writing these does not store a string: `__proto__` takes only
+        // objects, and an array's `length` is its size.
+        if matches!(key.as_str(), "__proto__" | "length") {
+            return None;
+        }
         let value: String = serde_json::from_str(cap.get(3)?.as_str()).ok()?;
         stored = stored.checked_add(key.len())?.checked_add(value.len())?;
         if stored > MAX_OUTPUT {
@@ -359,5 +366,20 @@ mod tests {
         assert!(decode(&"x".repeat(MAX_SOURCE + 1)).is_empty());
         assert!(js_table(js().split_once(';').expect("fixture separator").1, "tab", 2).is_none());
         assert!(decode(&ps(500, false))[0].text.starts_with("Write-Output"));
+    }
+    #[test]
+    fn atob_yields_latin1_and_table_ignores_special_keys() {
+        // `atob` maps each byte to one character; `é` in UTF-8 runs as `Ã©`.
+        let encoded: String = STANDARD
+            .encode("console.log('\u{e9}xx');")
+            .chars()
+            .rev()
+            .collect();
+        let source = format!(r#"eval(atob("{encoded}".split("").reverse().join("")))"#);
+        assert_eq!(decode(&source)[0].text, "console.log('\u{c3}\u{a9}xx');");
+        let proto = js()
+            .replace("tab[\"a\"]=", "tab[\"__proto__\"]=")
+            .replace("tab[\"a\"]+", "tab[\"__proto__\"]+");
+        assert!(decode(&proto).is_empty());
     }
 }

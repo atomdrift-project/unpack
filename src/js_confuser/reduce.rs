@@ -486,8 +486,7 @@ struct Program<'a> {
 
 /// Rewrite `source`, or `None` when it has no js-confuser constants to put
 /// back.
-pub(super) fn reduce(source: &str) -> Option<Reduction> {
-    let lexed = lex(source, MAX_TOKENS)?;
+pub(super) fn reduce(lexed: Lexed<'_>) -> Option<Reduction> {
     let mut program = Program::new(lexed)?;
     program.find_natives();
     program.find_caches();
@@ -504,7 +503,8 @@ pub(super) fn reduce(source: &str) -> Option<Reduction> {
         run.record(&text.as_str().into());
     }
     let rewritten = run.rewrite()?;
-    let source = fold_concatenation(&rewritten).unwrap_or(rewritten);
+    // Judged before folding, which re-reads the whole output: most sources
+    // that get this far are ordinary bundles with a few small tables.
     let readable = run
         .strings
         .iter()
@@ -513,6 +513,7 @@ pub(super) fn reduce(source: &str) -> Option<Reduction> {
     if readable < MIN_DECODED && run.table_strings < MIN_TABLE_STRINGS {
         return None;
     }
+    let source = fold_concatenation(&rewritten).unwrap_or(rewritten);
     Some(Reduction {
         source,
         decoded: run.decoded,
@@ -2675,45 +2676,94 @@ fn expression_stops(lx: &Lexed<'_>) -> Vec<u32> {
     stops
 }
 
-/// For each token, whether it lies inside a destructuring assignment target:
-/// `[…]` or `{…}` followed by `=`, `of` or `in`. A `[` after an operand is a
-/// subscript (`x[i] = v`), not a pattern. Overlapping ranges are summed with
-/// a difference array, so nesting costs nothing extra.
+/// For each token, whether a destructuring assignment target may write it:
+/// it lies in `[…]` or `{…}` followed by `=`, `of` or `in`, and not in what
+/// such a pattern only reads: a subscript's index, a computed key or a
+/// default value (`[o[T[0]]] = v` writes `o`; `{[T[1]]: x = T[2]} = v`
+/// writes `x`). A class field's computed name (`[T[3]] = v` in a class
+/// body) is read too. A `[` after an operand is a subscript, never a
+/// pattern. One pass with a stack of open brackets: other brackets inherit
+/// their context, so a pattern nested anywhere is still a target.
 fn destructuring_targets(lx: &Lexed<'_>) -> Vec<bool> {
+    /// An open bracket.
+    #[derive(Clone, Copy, Default)]
+    struct Frame {
+        /// A pattern may write what lies inside.
+        writes: bool,
+        /// It is a level of the pattern itself, so `=` starts a default.
+        pattern: bool,
+        /// Inside a default value, until the next `,`.
+        default: bool,
+        /// It is a class body.
+        class: bool,
+    }
     let n = lx.tokens.len();
-    let mut delta = vec![0i32; n + 1];
-    for close in 0..n {
-        let target = (lx.is(close, "]") || lx.is(close, "}"))
-            && (lx.is(close + 1, "=")
-                || lx.is_word(close + 1, "of")
-                || lx.is_word(close + 1, "in"));
-        let Some(open) = lx.partner(close).filter(|&open| target && open < close) else {
-            continue;
-        };
-        let subscript = lx.is(open, "[")
-            && open
-                .checked_sub(1)
-                .and_then(|b| Some(ends_operand(lx.kind(b)?, lx.text(b))))
-                .unwrap_or(false);
-        if subscript {
-            continue;
-        }
-        if let Some(d) = delta.get_mut(open) {
-            *d += 1;
-        }
-        if let Some(d) = delta.get_mut(close + 1) {
-            *d -= 1;
+    let mut out = vec![false; n];
+    let mut stack = vec![Frame::default()];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let top = stack.last().copied().unwrap_or_default();
+        let inherited = top.writes && !top.default;
+        *slot = inherited;
+        match lx.partner(i) {
+            Some(close) if close > i => {
+                let before = i.checked_sub(1);
+                let after_any =
+                    |words: &[&str]| before.is_some_and(|b| words.iter().any(|w| lx.is(b, w)));
+                let square = lx.is(i, "[");
+                let subscript = square
+                    && before
+                        .and_then(|b| Some(ends_operand(lx.kind(b)?, lx.text(b))))
+                        .unwrap_or(false);
+                let computed_key = square
+                    && (lx.is(close + 1, ":") && after_any(&["{", ","])
+                        || top.class && after_any(&["{", ";", "}", "static", "accessor"]));
+                let level = (square || lx.is(i, "{")) && !subscript && !computed_key;
+                let target = level
+                    && (lx.is(close + 1, "=")
+                        || lx.is_word(close + 1, "of")
+                        || lx.is_word(close + 1, "in"));
+                let writes = !subscript && !computed_key && (target || inherited);
+                stack.push(Frame {
+                    writes,
+                    pattern: writes && level,
+                    default: false,
+                    class: lx.is(i, "{") && class_body(lx, i),
+                });
+                *slot = writes || inherited;
+            }
+            Some(_) => {
+                stack.pop();
+            }
+            None if top.pattern && (lx.is(i, "=") || lx.is(i, ",")) => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.default = lx.is(i, "=");
+                }
+            }
+            None => {}
         }
     }
-    let mut depth = 0;
-    delta
-        .iter()
-        .take(n)
-        .map(|d| {
-            depth += d;
-            depth > 0
-        })
-        .collect()
+    out
+}
+
+/// Whether the `{` at `open` starts a class body: only names, `.`,
+/// `extends` and bracketed groups lie between it and a `class` keyword.
+/// Anything else, a `}` included, answers no: the reading under which
+/// [`destructuring_targets`] stays sound.
+fn class_body(lx: &Lexed<'_>, open: usize) -> bool {
+    let mut j = open;
+    while let Some(b) = j.checked_sub(1) {
+        if lx.is_word(b, "class") {
+            return !b
+                .checked_sub(1)
+                .is_some_and(|p| lx.is(p, ".") || lx.is(p, "?."));
+        }
+        j = match lx.partner(b) {
+            Some(p) if p < b && !lx.is(b, "}") => p,
+            None if lx.kind(b) == Some(Kind::Ident) || lx.is(b, ".") => b,
+            _ => return false,
+        };
+    }
+    false
 }
 
 /// Join adjacent string literals: `"Log" + "in Data"` becomes `"Login

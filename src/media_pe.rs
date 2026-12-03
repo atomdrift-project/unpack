@@ -147,8 +147,10 @@ pub fn xor_pes(data: &[u8]) -> Vec<Image> {
                     .then_some((offset, key))
             });
     // Each candidate decodes to the end of the input, so overlapping ones
-    // would multiply it: all decodes together stay within the input's size.
-    let mut budget = data.len();
+    // multiply it. An installer can hold several images back to back (one
+    // real sample needs 1.6 times its size), so all decodes together get a
+    // few times the input, never more than 64 MiB.
+    let mut budget = data.len().saturating_mul(4).min(64 * 1024 * 1024);
     let mut out = Vec::new();
     for (offset, key) in candidates.take(MAX_CANDIDATES) {
         let Some(source) = data.get(offset..).filter(|s| s.len() <= MAX_OUTPUT) else {
@@ -244,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_xor_images_decode_within_the_input_size() {
+    fn overlapping_xor_images_decode_within_a_few_input_sizes() {
         // Back-to-back images each decode to the end of the input; without a
         // shared budget that retains about half the input per image.
         let key = 0x5a;
@@ -255,6 +257,7 @@ mod tests {
             .collect();
         let found = xor_pes(&media);
         assert_eq!(found[0].offset, 0);
-        assert!(found.iter().map(|image| image.data.len()).sum::<usize>() <= media.len());
+        assert!(found.iter().map(|image| image.data.len()).sum::<usize>() <= 4 * media.len());
+        assert!(found.len() < MAX_CANDIDATES);
     }
 }

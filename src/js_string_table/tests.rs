@@ -479,53 +479,78 @@ fn reduces_log_electron_lazy_decoder_excerpt() {
     // The checksum is never rewritten.
     assert!(out.contains("parseInt(_0x14ecfa(0xb4f,0xbe1))"));
 }
-mod probe_tmp {
-    use super::*;
-    fn time(label: &str, s: &str) {
-        let tree = crate::script::javascript(s).unwrap();
-        let t = std::time::Instant::now();
-        let r = decode(s, &tree);
-        eprintln!(
-            "{label}: len={} {:?} some={}",
-            s.len(),
-            t.elapsed(),
-            r.is_some()
-        );
+#[test]
+fn objects_written_through_patterns_or_with_unknown_keys_stay_unreduced() {
+    assert_eq!(reduce(BASE).expect("baseline").matches("b5.a").count(), 0);
+    let declared = "const b5 = {";
+    for source in [
+        BASE.replacen(declared, &format!("[b5.a] = [0]; {declared}"), 1),
+        BASE.replacen(declared, &format!("({{ v: b5.a }} = {{}}); {declared}"), 1),
+        BASE.replacen(declared, &format!("for (b5.a in {{}}); {declared}"), 1),
+        BASE.replacen(declared, "const b5 = { ...extra,", 1),
+        BASE.replacen(declared, "const b5 = { [k]: 1,", 1),
+    ] {
+        let out = reduce(&source).expect("other lookups still reduce");
+        assert!(out.matches("b5.a").count() > 1, "b5 was reduced");
     }
-    #[test]
-    #[ignore]
-    fn probe() {
-        let entries: Vec<String> = (0..MAX_TABLE - 30).map(|i| format!("'{i}x'")).collect();
-        let huge = LAZY
-            .replace(
-                "const v=['x19'",
-                &format!("const v=[{},'x19'", entries.join(",")),
-            )
-            .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
-        time("huge", &huge);
-        for n in [1000usize, 4000, 16000] {
-            let ws: String = (0..n)
-                .map(|i| format!("function g{i}(){{var w=1;return w}}"))
-                .collect();
-            time(&format!("huge + w bindings {n}"), &format!("{ws}{huge}"));
-        }
-        let reads: String = (0..200).map(|_| "o.a,").collect();
-        for n in [1000usize, 4000] {
-            let fns: String = (0..n)
-                .map(|i| format!("function f{i}(k){{var o={{a:1}};return k({reads}0)}}"))
-                .collect();
-            time(&format!("fn objs reads {n}"), &format!("{LAZY}{fns}"));
-        }
-        for d in [1000usize, 4000] {
-            let open: String = (0..d).map(|_| "function f(){var o={a:1};k(o.a);").collect();
-            let close: String = (0..d).map(|_| "}").collect();
-            time(&format!("deep fns {d}"), &format!("{LAZY}{open}{close}"));
-            let open: String = (0..d * 10).map(|_| "[a,").collect();
-            let close: String = (0..d * 10).map(|_| "]").collect();
-            time(
-                &format!("deep arrays {}", d * 10),
-                &format!("{LAZY}x={open}1{close};"),
-            );
-        }
+}
+#[test]
+fn numbers_print_and_parse_as_javascript_does() {
+    for (n, text) in [
+        (123.0, "123"),
+        (-0.0, "0"),
+        (0.1, "0.1"),
+        (1.5e-6, "0.0000015"),
+        (1e-7, "1e-7"),
+        (1e20, "100000000000000000000"),
+        (1e21, "1e+21"),
+        (-2.5e-8, "-2.5e-8"),
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+        (f64::NAN, "NaN"),
+    ] {
+        assert_eq!(js_number_text(n), text, "{n}");
     }
+    for (text, n) in [
+        ("  12px", 12.0),
+        ("\u{feff}-7", -7.0),
+        ("0x1f", 31.0),
+        ("-0X10", -16.0),
+        ("08", 8.0),
+    ] {
+        assert_eq!(parse_int(text).to_bits(), f64::to_bits(n), "{text}");
+    }
+    for text in ["", "px", "-", "0x", "\u{85}1"] {
+        assert!(parse_int(text).is_nan(), "{text:?}");
+    }
+}
+#[test]
+fn many_lookups_and_deep_nesting_stay_linear() {
+    let table = r#"
+function table() {
+  const values = ['11a', '22b', 'Chrome', 'User Data', 'chrome.e', 'x5', 'x6', 'x7', 'x8', 'x9', 'x10', 'x11', 'x12', 'x13', 'x14', 'x15', 'x16', 'x17', 'x18', 'x19'];
+  table = function() { return values; };
+  return table();
+}
+function decode(i) { i = i - 16; const values = table(); let value = values[i]; return value; }
+(function(t, expected) {
+  const values = t();
+  while (!![]) { try { const result = parseInt(decode(16)); if (result === expected) break; else values.push(values.shift()); } catch (e) { values.push(values.shift()); } }
+})(table, 22);
+"#;
+    // Each nested function holds a same-named, written object: every scope
+    // and object query once walked up the whole nest.
+    let depth = 2_000;
+    let mut source = table.to_owned();
+    for _ in 0..depth {
+        source.push_str("function f() { const o = {k: 'v'}; o.k = 'w';\n");
+    }
+    for _ in 0..20_000 {
+        source.push_str("console.log(decode(18));\n");
+    }
+    source.push_str(&"}".repeat(depth));
+    let started = std::time::Instant::now();
+    let out = reduce(&source).expect("proved rotation");
+    assert_cheap(started);
+    assert_eq!(out.matches("console.log(\"User Data\")").count(), 20_000);
 }

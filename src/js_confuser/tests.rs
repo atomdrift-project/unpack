@@ -520,8 +520,8 @@ fn reduce_survives_adversarial_input() {
     }
     // Deep nesting and unbalanced brackets do not tokenize.
     let deep = format!("{}{}", "(".repeat(100_000), ")".repeat(100_000));
-    let _ = reduce::reduce(&deep);
-    assert!(reduce::reduce(&"[".repeat(10_000)).is_none());
+    let _ = lex::lex(&deep, reduce::MAX_TOKENS).and_then(reduce::reduce);
+    assert!(lex::lex(&"[".repeat(10_000), reduce::MAX_TOKENS).is_none());
     // An accessor that recurses into itself hits the depth cap.
     let recursive = source.replace(
         "function __p_idx(p){return __p_dlr[",
@@ -617,7 +617,7 @@ fn diagnose() {
     }
     println!("{}", reduce::describe(text));
     let start = std::time::Instant::now();
-    let reduced = reduce::reduce(text);
+    let reduced = lexed.and_then(reduce::reduce);
     println!(
         "reduce: {:?} in {:?}",
         reduced
@@ -790,6 +790,40 @@ fn tables_written_at_run_time_are_not_put_back() {
         let source = program(&alphabet).replace("var split=", &format!("{read}\nvar split="));
         let found = recover(source.as_bytes()).expect("reduced");
         assert!(found.source.contains(&first), "{read}");
+    }
+}
+
+#[test]
+fn reads_in_a_pattern_subscript_index_keep_the_table() {
+    // `[o[T[0]]] = v` writes `o`; the table is only read to find the key.
+    // A pattern nested inside that index still writes what it names.
+    let alphabet = shuffled_alphabet(4);
+    let first = format!("sink({})", serde_json::to_string(SECRETS[0]).unwrap());
+    for read in [
+        "[o[__p_dlr[0]]] = [1];",
+        "({k: o[-__p_dlr[1]]} = {k: 1});",
+        "({a: b, [__p_dlr[0]]: c} = {});",
+        "class K extends o.p { x = 1; [__p_dlr[0]] = 2; static [__p_dlr[1]] = 3 }",
+        "({k: a = __p_dlr[0], b = __p_dlr[1]} = {});",
+        "[a = __p_dlr[0], [b = __p_dlr[1]] = []] = [];",
+    ] {
+        let source = program(&alphabet).replace("var split=", &format!("{read}\nvar split="));
+        let found = recover(source.as_bytes()).expect("reduced");
+        assert!(found.source.contains(&first), "{read}");
+    }
+    for nested in [
+        "[o[[__p_dlr[0]] = [5]]] = [1];",
+        "({[k]: __p_dlr[0]} = {});",
+        "x = o.class\n{ [__p_dlr[0]] = [5] }",
+        "class K { m() { [__p_dlr[0]] = [5] } }",
+        "[a = 1, __p_dlr[0]] = [1, 5];",
+        "({a = 1, b: __p_dlr[0]} = {b: 5});",
+        "[a = [__p_dlr[0]] = [5]] = [];",
+    ] {
+        let source = program(&alphabet).replace("var split=", &format!("{nested}\nvar split="));
+        if let Some(found) = recover(source.as_bytes()) {
+            assert!(!found.source.contains(&first), "{nested}");
+        }
     }
 }
 

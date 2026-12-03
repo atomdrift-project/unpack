@@ -5,8 +5,8 @@
 //! JavaScript, follows imports, or substitutes dynamic call arguments. The host
 //! remains analyzed separately; the result is an additional decoded source view.
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-use std::{cell::Cell, collections::HashMap};
-use tree_sitter::{Node, Tree};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, sync::LazyLock};
+use tree_sitter::{Language, Node, Tree};
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
@@ -40,18 +40,19 @@ impl Val {
             decoded: false,
         }
     }
+    /// ECMAScript `ToNumber`.
     fn numeric(&self) -> f64 {
         match &self.value {
             Value::Number(n) => *n,
             Value::String(s) => {
-                let s = s.trim();
+                let s = s.trim_matches(js_space);
                 if s.is_empty() {
                     return 0.;
                 }
                 for (prefixes, radix) in [(["0x", "0X"], 16), (["0o", "0O"], 8), (["0b", "0B"], 2)]
                 {
-                    if prefixes.iter().any(|prefix| s.starts_with(prefix)) {
-                        return u64::from_str_radix(&s[2..], radix).map_or(f64::NAN, |n| n as f64);
+                    if let Some(digits) = prefixes.iter().find_map(|p| s.strip_prefix(p)) {
+                        return radix_value(digits, radix).unwrap_or(f64::NAN);
                     }
                 }
                 if matches!(s, "Infinity" | "+Infinity" | "-Infinity") {
@@ -71,12 +72,86 @@ impl Val {
             }
         }
     }
-    fn text(&self) -> String {
+    /// ECMAScript `ToString`.
+    fn text(&self) -> Cow<'_, str> {
         match &self.value {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
+            Value::String(s) => Cow::Borrowed(s),
+            Value::Number(n) => Cow::Owned(js_number_text(*n)),
         }
     }
+    fn into_text(self) -> String {
+        match self.value {
+            Value::String(s) => s,
+            Value::Number(n) => js_number_text(n),
+        }
+    }
+}
+/// ECMAScript white space and line terminators, which `ToNumber` and
+/// `parseInt` skip. Unicode `White_Space` adds U+0085 and lacks U+FEFF.
+fn js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+/// The value of nonempty `digits` in `radix` (2, 8 or 16), rounded to
+/// nearest as ECMAScript rounds it at any length.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "u128 to f64 rounds to nearest; the sticky bit makes that exact"
+)]
+fn radix_value(digits: &str, radix: u32) -> Option<f64> {
+    // `from_str_radix` would also accept a leading sign; JavaScript does not.
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let bits = radix.trailing_zeros();
+    let (mut mantissa, mut scale) = (0u128, 0i32);
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        if mantissa >> (128 - bits) == 0 {
+            mantissa = mantissa << bits | u128::from(digit);
+        } else {
+            // Past 124 significant bits a digit only decides rounding: keep
+            // it as a sticky low bit, far below the 53 an f64 holds.
+            scale = scale.saturating_add(bits.cast_signed());
+            mantissa |= u128::from(digit != 0);
+        }
+    }
+    Some(mantissa as f64 * 2f64.powi(scale))
+}
+/// ECMAScript `Number::toString`: the shortest round-trip digits, placed
+/// as JavaScript places them (`1e+21`, `1e-7`, `Infinity`, `0` for `-0`).
+fn js_number_text(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".into();
+    }
+    if n == 0. {
+        return "0".into();
+    }
+    if n.is_infinite() {
+        return if n > 0. { "Infinity" } else { "-Infinity" }.into();
+    }
+    // `{:e}` prints the shortest round-trip digits as `d.ddde±x`.
+    let scientific = format!("{:e}", n.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits = mantissa.replace('.', "");
+    let k = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    // The decimal point sits after `point` digits.
+    let point = exponent.parse::<i64>().unwrap_or(0) + 1;
+    let body = if k <= point && point <= 21 {
+        digits + &"0".repeat(usize::try_from(point - k).unwrap_or(0))
+    } else if 0 < point && point <= 21 {
+        let (int, frac) = digits.split_at(usize::try_from(point).unwrap_or(0));
+        format!("{int}.{frac}")
+    } else if -6 < point && point <= 0 {
+        format!(
+            "0.{}{digits}",
+            "0".repeat(usize::try_from(-point).unwrap_or(0))
+        )
+    } else {
+        let sign = if point > 0 { '+' } else { '-' };
+        let (first, rest) = digits.split_at(1);
+        let dot = if rest.is_empty() { "" } else { "." };
+        format!("{first}{dot}{rest}e{sign}{}", (point - 1).abs())
+    };
+    if n < 0. { format!("-{body}") } else { body }
 }
 struct Table {
     binding: usize,
@@ -121,18 +196,63 @@ struct Decoder {
 }
 struct Context<'a> {
     source: &'a str,
-    references: HashMap<String, Vec<Node<'a>>>,
-    bindings: HashMap<String, Vec<Binding>>,
+    scopes: Scopes<'a>,
     tables: Vec<Table>,
     objects: Vec<Object>,
     proxies: Vec<Proxy<'a>>,
     decoders: Vec<Decoder>,
-    /// Positions in `proxies` and `decoders`, by name.
+    /// Positions in `objects`, `proxies` and `decoders`, by name.
+    object_names: HashMap<String, Vec<usize>>,
     proxy_names: HashMap<String, Vec<usize>>,
     decoder_names: HashMap<String, Vec<usize>>,
     active: usize,
     rotation: usize,
     fuel: Cell<usize>,
+}
+static JAVASCRIPT: LazyLock<Language> = LazyLock::new(|| tree_sitter_javascript::LANGUAGE.into());
+/// JavaScript node kind names by kind id. `Node::kind` re-measures and
+/// re-validates the grammar's C string on every call, which was a third of
+/// decoding a large file.
+static KINDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let language: &'static Language = &JAVASCRIPT;
+    (0..language.node_kind_count())
+        .map(|id| {
+            u16::try_from(id)
+                .ok()
+                .and_then(|id| language.node_kind_for_id(id))
+                .unwrap_or_default()
+        })
+        .collect()
+});
+/// JavaScript field names, at their field ids less one. Tree-sitter looks a
+/// field name up with a C string compare against every field name.
+static FIELDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let language: &'static Language = &JAVASCRIPT;
+    (1..=language.field_count())
+        .map(|id| {
+            u16::try_from(id)
+                .ok()
+                .and_then(|id| language.field_name_for_id(id))
+                .unwrap_or_default()
+        })
+        .collect()
+});
+/// `n.kind()`. Every node here is from a JavaScript tree; [`decode`] checks.
+fn kind<'t>(n: Node<'t>) -> &'t str {
+    KINDS
+        .get(usize::from(n.kind_id()))
+        .copied()
+        .unwrap_or_else(|| n.kind())
+}
+/// `child_by_field_name`, by field id; see [`FIELDS`] and [`kind`].
+trait Field<'t> {
+    fn field(&self, name: &str) -> Option<Node<'t>>;
+}
+impl<'t> Field<'t> for Node<'t> {
+    fn field(&self, name: &str) -> Option<Node<'t>> {
+        let id = FIELDS.iter().position(|f| *f == name)? + 1;
+        self.child_by_field_id(u16::try_from(id).ok()?)
+    }
 }
 fn text<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
     s.get(n.byte_range())
@@ -140,12 +260,15 @@ fn text<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
 fn children(n: Node<'_>) -> Vec<Node<'_>> {
     let mut c = n.walk();
     n.named_children(&mut c)
-        .filter(|n| n.kind() != "comment")
+        .filter(|n| kind(*n) != "comment")
         .collect()
 }
 fn scope_function(n: Node<'_>) -> bool {
+    scope_function_kind(kind(n))
+}
+fn scope_function_kind(kind: &str) -> bool {
     matches!(
-        n.kind(),
+        kind,
         "function_declaration"
             | "function_expression"
             | "arrow_function"
@@ -153,20 +276,15 @@ fn scope_function(n: Node<'_>) -> bool {
             | "generator_function_declaration"
     )
 }
-fn scope(mut n: Node<'_>) -> Span {
-    while let Some(p) = n.parent() {
-        n = p;
-        if scope_function(n) || n.kind() == "program" {
-            return (n.start_byte(), n.end_byte());
-        }
-    }
-    (0, usize::MAX)
+/// The nearest function or program enclosing `n`.
+fn scope<'a>(parents: &Parents<'a>, n: Node<'a>) -> Span {
+    parents.get(&n.id()).map_or((0, usize::MAX), |up| up.scope)
 }
 fn covers(span: Span, at: usize) -> bool {
     span.0 <= at && at < span.1
 }
 fn raw_string(n: Node<'_>, source: &str) -> Option<String> {
-    if !matches!(n.kind(), "string" | "string_literal") {
+    if !matches!(kind(n), "string" | "string_literal") {
         return None;
     }
     let s = text(n, source)?;
@@ -177,130 +295,93 @@ fn raw_string(n: Node<'_>, source: &str) -> Option<String> {
     Some(crate::script::decode_escapes(s.get(1..s.len() - 1)?))
 }
 fn member<'a>(n: Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
-    if n.kind() == "member_expression" {
+    if kind(n) == "member_expression" {
         Some((
-            n.child_by_field_name("object")?,
-            text(n.child_by_field_name("property")?, source)?.to_owned(),
+            n.field("object")?,
+            text(n.field("property")?, source)?.to_owned(),
         ))
-    } else if n.kind() == "subscript_expression" {
-        Some((
-            n.child_by_field_name("object")?,
-            raw_string(n.child_by_field_name("index")?, source)?,
-        ))
+    } else if kind(n) == "subscript_expression" {
+        Some((n.field("object")?, raw_string(n.field("index")?, source)?))
     } else {
         None
     }
 }
 // Numeric proxy constants must not escape or be assigned through aliases.
-fn immutable_object(
-    object: &Object,
-    references: &HashMap<String, Vec<Node<'_>>>,
-    bindings: &HashMap<String, Vec<Binding>>,
-    source: &str,
-) -> bool {
-    references
-        .get(&object.name)
+fn immutable_object(object: &Object, scopes: &Scopes<'_>, source: &str) -> bool {
+    let group = scopes.groups.get(&object.declaration);
+    // A second declaration in the same scope reassigns the object.
+    if group
+        .and_then(|g| scopes.declarations.get(g))
+        .is_some_and(|d| d.len() > 1)
+    {
+        return false;
+    }
+    group
+        .and_then(|g| scopes.uses.get(g))
         .into_iter()
         .flatten()
         .filter(|n| {
             covers(object.scope, n.start_byte())
-                && matches!(n.kind(), "identifier" | "shorthand_property_identifier")
+                && matches!(kind(**n), "identifier" | "shorthand_property_identifier")
                 && text(**n, source) == Some(object.name.as_str())
-                && may_resolve_at(bindings, &object.name, n.start_byte(), object.declaration)
         })
         .all(|n| {
-            if shadowed_parameter(*n, object, source) {
-                return true;
-            }
             if n.start_byte() == object.declaration {
                 return true;
             }
-            let Some(parent) = n.parent() else {
+            let Some(parent) = scopes.parent(*n) else {
                 return false;
             };
-            if !matches!(parent.kind(), "member_expression" | "subscript_expression")
+            if !matches!(kind(parent), "member_expression" | "subscript_expression")
                 || parent
-                    .child_by_field_name("object")
+                    .field("object")
                     .is_none_or(|o| o.byte_range() != n.byte_range())
             {
                 return false;
             }
-            let mut ancestor = parent;
-            while let Some(next) = ancestor.parent() {
-                if next.start_byte() < object.scope.0 || next.end_byte() > object.scope.1 {
-                    break;
-                }
-                let target = if matches!(
-                    next.kind(),
-                    "assignment_expression" | "augmented_assignment_expression"
-                ) {
-                    next.child_by_field_name("left")
-                } else if next.kind() == "update_expression"
-                    || (next.kind() == "unary_expression"
-                        && next
-                            .child_by_field_name("operator")
-                            .and_then(|n| text(n, source))
-                            == Some("delete"))
-                {
-                    next.child_by_field_name("argument")
-                        .or_else(|| next.named_child(0))
-                } else {
-                    None
-                };
-                if target.is_some_and(|mut target| {
-                    while matches!(
-                        target.kind(),
-                        "member_expression" | "subscript_expression" | "parenthesized_expression"
-                    ) {
-                        let Some(child) = target.child_by_field_name("object").or_else(|| {
-                            (target.kind() == "parenthesized_expression")
-                                .then(|| target.named_child(0))
-                                .flatten()
-                        }) else {
-                            break;
-                        };
-                        target = child;
-                    }
-                    text(target, source) == Some(object.name.as_str())
-                }) {
-                    return false;
-                }
-                if next.kind().ends_with("statement") {
-                    break;
-                }
-                ancestor = next;
+            // Every write through the object is to a target chain rooted at
+            // one of its references (`o.a`, `(o['b']).c`), so walking up just
+            // that chain finds it; each node is in at most one chain.
+            let mut target = parent;
+            while let Some(up) = scopes.parent(target).filter(|up| {
+                kind(*up) == "parenthesized_expression"
+                    || (matches!(kind(*up), "member_expression" | "subscript_expression")
+                        && up.field("object") == Some(target))
+            }) {
+                target = up;
             }
-            true
+            !scopes
+                .parent(target)
+                .is_some_and(|p| written(p, target, source))
         })
 }
-
-fn shadowed_parameter(mut n: Node<'_>, object: &Object, source: &str) -> bool {
-    while let Some(p) = n.parent() {
-        n = p;
-        if (n.start_byte(), n.end_byte()) == object.scope {
-            return false;
+/// Whether `parent` writes or deletes its child `target`: assignments,
+/// updates, `delete`, `for (... in/of ...)` heads and destructuring targets.
+fn written(parent: Node<'_>, target: Node<'_>, source: &str) -> bool {
+    let is = |n: Option<Node<'_>>| n == Some(target);
+    match kind(parent) {
+        "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
+            is(parent.field("left"))
         }
-        if (is_function(n) || n.kind() == "arrow_function")
-            && n.child_by_field_name("parameters").is_some_and(|p| {
-                children(p)
-                    .iter()
-                    .any(|n| text(*n, source) == Some(object.name.as_str()))
-            })
-        {
-            return true;
+        "update_expression" => true,
+        "unary_expression" => {
+            parent.field("operator").and_then(|n| text(n, source)) == Some("delete")
         }
+        "array_pattern" | "rest_pattern" => true,
+        "pair_pattern" => is(parent.field("value")),
+        "assignment_pattern" | "object_assignment_pattern" => is(parent.field("left")),
+        _ => false,
     }
-    false
 }
 fn forward_arity(n: Node<'_>, source: &str) -> Option<usize> {
     if text(n, source)?.trim_start().starts_with("async") {
         return None;
     }
-    if !is_function(n) && n.kind() != "arrow_function" {
+    if !is_function(n) && kind(n) != "arrow_function" {
         return None;
     }
-    let parameters = children(n.child_by_field_name("parameters")?);
-    if parameters.is_empty() || parameters.iter().any(|p| p.kind() != "identifier") {
+    let parameters = children(n.field("parameters")?);
+    if parameters.is_empty() || parameters.iter().any(|p| kind(*p) != "identifier") {
         return None;
     }
     let names: std::collections::HashSet<_> =
@@ -308,68 +389,72 @@ fn forward_arity(n: Node<'_>, source: &str) -> Option<usize> {
     if names.len() != parameters.len() {
         return None;
     }
-    let &[statement] = children(n.child_by_field_name("body")?).as_slice() else {
+    let &[statement] = children(n.field("body")?).as_slice() else {
         return None;
     };
-    if statement.kind() != "return_statement" {
+    if kind(statement) != "return_statement" {
         return None;
     }
     let call = statement.named_child(0)?;
     let (target, forwarded) = parameters.split_first()?;
-    if call.kind() != "call_expression"
-        || call
-            .child_by_field_name("function")
-            .and_then(|n| text(n, source))
-            != text(*target, source)
+    if kind(call) != "call_expression"
+        || call.field("function").and_then(|n| text(n, source)) != text(*target, source)
     {
         return None;
     }
-    let arguments = children(call.child_by_field_name("arguments")?);
+    let arguments = children(call.field("arguments")?);
     if arguments.len() != forwarded.len()
         || !arguments
             .iter()
             .zip(forwarded)
-            .all(|(a, p)| a.kind() == "identifier" && text(*a, source) == text(*p, source))
+            .all(|(a, p)| kind(*a) == "identifier" && text(*a, source) == text(*p, source))
     {
         return None;
     }
     Some(parameters.len())
 }
+/// The property name a literal key spells. Computed and numeric keys, whose
+/// property names this reducer does not compute, have none.
+fn property_key(key: Node<'_>, source: &str) -> Option<String> {
+    match kind(key) {
+        "property_identifier" => text(key, source).map(str::to_owned),
+        _ => raw_string(key, source),
+    }
+}
 fn add_literal_objects<'a>(ctx: &mut Context<'a>, all: &[Node<'a>]) {
-    for &n in all {
+    'objects: for &n in all {
         let Some((name, value)) = declaration(n) else {
             continue;
         };
-        if value.kind() != "object"
-            || ctx
-                .objects
-                .iter()
-                .any(|o| o.declaration == name.start_byte())
-        {
+        if kind(value) != "object" {
             continue;
         }
         let Some(name_text) = text(name, ctx.source) else {
             continue;
         };
+        if named(&ctx.object_names, name_text, &ctx.objects)
+            .any(|o| o.declaration == name.start_byte())
+        {
+            continue;
+        }
         let mut object = Object {
-            visible: visible_scope(n),
+            visible: visible_scope(&ctx.scopes.parents, n),
             declaration: name.start_byte(),
             name: name_text.to_owned(),
-            scope: scope(n),
+            scope: scope(&ctx.scopes.parents, n),
             fields: HashMap::new(),
             forwards: HashMap::new(),
         };
         for pair in children(value) {
+            // A spread, shorthand, method or computed key can (re)define any
+            // property, so an object with one is not a table of constants.
             let (Some(key), Some(value)) = (
-                pair.child_by_field_name("key"),
-                pair.child_by_field_name("value"),
+                pair.field("key")
+                    .filter(|_| kind(pair) == "pair")
+                    .and_then(|key| property_key(key, ctx.source)),
+                pair.field("value"),
             ) else {
-                continue;
-            };
-            let key =
-                raw_string(key, ctx.source).or_else(|| text(key, ctx.source).map(str::to_owned));
-            let Some(key) = key else {
-                continue;
+                continue 'objects;
             };
             object.fields.remove(&key);
             object.forwards.remove(&key);
@@ -378,13 +463,17 @@ fn add_literal_objects<'a>(ctx: &mut Context<'a>, all: &[Node<'a>]) {
             }
             if let Some(arity) = forward_arity(value, ctx.source) {
                 object.forwards.insert(key, arity);
-            } else if let Some(value) = ctx.eval(value, &HashMap::new(), 0) {
+            } else if let Some(value) = ctx.eval(value, &[], 0) {
                 object.fields.insert(key, value);
             }
         }
         if (!object.fields.is_empty() || !object.forwards.is_empty())
-            && immutable_object(&object, &ctx.references, &ctx.bindings, ctx.source)
+            && immutable_object(&object, &ctx.scopes, ctx.source)
         {
+            ctx.object_names
+                .entry(object.name.clone())
+                .or_default()
+                .push(ctx.objects.len());
             ctx.objects.push(object);
         }
         if ctx.objects.len() > 4096 {
@@ -397,35 +486,27 @@ fn render_reduced<'a>(ctx: &Context<'a>, n: Node<'a>, depth: usize) -> Option<St
         return None;
     }
     // Constant joins are the obfuscator's split strings ('htt' + 'p').
-    if let Some(value) = ctx.eval(n, &HashMap::new(), 0)
+    if let Some(value) = ctx.eval(n, &[], 0)
         && (value.decoded
             || matches!(
-                n.kind(),
+                kind(n),
                 "member_expression" | "subscript_expression" | "binary_expression"
             ))
         && let Value::String(value) = value.value
     {
         return serde_json::to_string(&value).ok();
     }
-    if n.kind() == "call_expression" {
-        let function = n.child_by_field_name("function")?;
-        let (receiver, key) = ctx.member_value(function, &HashMap::new(), 0)?;
-        let object = ctx
-            .objects
-            .iter()
-            .filter(|o| {
-                Some(o.name.as_str()) == text(receiver, ctx.source)
-                    && covers(o.visible, n.start_byte())
-                    && ctx.resolves(&o.name, n.start_byte(), o.declaration)
-            })
-            .min_by_key(|o| o.visible.1 - o.visible.0)?;
+    if kind(n) == "call_expression" {
+        let function = n.field("function")?;
+        let (receiver, key) = ctx.member_value(function, &[], 0)?;
+        let object = ctx.object(text(receiver, ctx.source)?, receiver.start_byte())?;
         let arity = *object.forwards.get(&key)?;
-        let arguments = children(n.child_by_field_name("arguments")?);
+        let arguments = children(n.field("arguments")?);
         let (&callee, rest) = arguments.split_first()?;
         if arguments.len() != arity
-            || callee.kind() != "identifier"
+            || kind(callee) != "identifier"
             || text(callee, ctx.source) == Some("eval")
-            || arguments.iter().any(|n| n.kind() == "spread_element")
+            || arguments.iter().any(|n| kind(*n) == "spread_element")
         {
             return None;
         }
@@ -451,23 +532,22 @@ fn render_children<'a>(ctx: &Context<'a>, n: Node<'a>, depth: usize) -> Option<S
     if let Some(value) = render_reduced(ctx, n, depth + 1) {
         return Some(value);
     }
-    let mut out = text(n, ctx.source)?.to_owned();
-    for child in children(n).into_iter().rev() {
-        let value = render_children(ctx, child, depth + 1)?;
-        if Some(value.as_str()) != text(child, ctx.source) {
-            out.replace_range(
-                child.start_byte() - n.start_byte()..child.end_byte() - n.start_byte(),
-                &value,
-            );
-        }
+    // Splice the rendered children front to back between their gaps.
+    let mut out = String::new();
+    let mut at = n.start_byte();
+    for child in children(n) {
+        out.push_str(ctx.source.get(at..child.start_byte())?);
+        out.push_str(&render_children(ctx, child, depth + 1)?);
+        at = child.end_byte();
     }
+    out.push_str(ctx.source.get(at..n.end_byte())?);
     Some(out)
 }
 
 fn unwrap(mut n: Node<'_>) -> Node<'_> {
     loop {
         if !matches!(
-            n.kind(),
+            kind(n),
             "parenthesized_expression" | "expression_statement" | "else_clause" | "statement_block"
         ) {
             return n;
@@ -479,10 +559,10 @@ fn unwrap(mut n: Node<'_>) -> Node<'_> {
     }
 }
 fn table_producer(f: Node<'_>, binding: Node<'_>, source: &str) -> bool {
-    let Some(name) = f.child_by_field_name("name").and_then(|n| text(n, source)) else {
+    let Some(name) = f.field("name").and_then(|n| text(n, source)) else {
         return false;
     };
-    let Some(body) = f.child_by_field_name("body").map(children) else {
+    let Some(body) = f.field("body").map(children) else {
         return false;
     };
     let &[declaration, assignment, result] = body.as_slice() else {
@@ -490,77 +570,68 @@ fn table_producer(f: Node<'_>, binding: Node<'_>, source: &str) -> bool {
     };
     if !matches!(children(declaration).as_slice(), &[declarator]
         if declarator
-            .child_by_field_name("name")
+            .field("name")
             .is_some_and(|n| n.byte_range() == binding.byte_range()))
     {
         return false;
     }
     let assigned = unwrap(assignment);
-    if assigned.kind() != "assignment_expression"
-        || assigned
-            .child_by_field_name("left")
-            .and_then(|n| text(n, source))
-            != Some(name)
+    if kind(assigned) != "assignment_expression"
+        || assigned.field("left").and_then(|n| text(n, source)) != Some(name)
     {
         return false;
     }
-    let Some(cache) = assigned.child_by_field_name("right") else {
+    let Some(cache) = assigned.field("right") else {
         return false;
     };
     if !is_function(cache) {
         return false;
     }
-    let Some(cache_body) = cache.child_by_field_name("body").map(children) else {
+    let Some(cache_body) = cache.field("body").map(children) else {
         return false;
     };
     if !matches!(cache_body.as_slice(), &[cached]
-        if cached.kind() == "return_statement"
+        if kind(cached) == "return_statement"
             && cached.named_child(0).and_then(|n| text(n, source)) == text(binding, source))
     {
         return false;
     }
-    if result.kind() != "return_statement" {
+    if kind(result) != "return_statement" {
         return false;
     }
     let Some(call) = result.named_child(0) else {
         return false;
     };
-    call.kind() == "call_expression"
+    kind(call) == "call_expression"
+        && call.field("function").and_then(|n| text(n, source)) == Some(name)
         && call
-            .child_by_field_name("function")
-            .and_then(|n| text(n, source))
-            == Some(name)
-        && call
-            .child_by_field_name("arguments")
+            .field("arguments")
             .is_some_and(|n| children(n).is_empty())
 }
 fn rotate_call(n: Node<'_>, array: &str, source: &str) -> bool {
     let n = unwrap(n);
-    if n.kind() != "call_expression" {
+    if kind(n) != "call_expression" {
         return false;
     }
-    let Some((object, key)) = n
-        .child_by_field_name("function")
-        .and_then(|n| member(n, source))
-    else {
+    let Some((object, key)) = n.field("function").and_then(|n| member(n, source)) else {
         return false;
     };
     if text(object, source) != Some(array) || key != "push" {
         return false;
     }
-    let Some(args) = n.child_by_field_name("arguments").map(children) else {
+    let Some(args) = n.field("arguments").map(children) else {
         return false;
     };
     let &[inner] = args.as_slice() else {
         return false;
     };
-    inner.kind() == "call_expression"
+    kind(inner) == "call_expression"
         && inner
-            .child_by_field_name("function")
+            .field("function")
             .and_then(|n| member(n, source))
             .is_some_and(|(object, key)| text(object, source) == Some(array) && key == "shift")
         && inner
-            .child_by_field_name("arguments")
+            .field("arguments")
             .is_some_and(|n| children(n).is_empty())
 }
 fn rotation_shape(
@@ -570,23 +641,21 @@ fn rotation_shape(
     checksum: Node<'_>,
 ) -> bool {
     let source = ctx.source;
-    let Some(parameters) = function.child_by_field_name("parameters").map(children) else {
+    let Some(parameters) = function.field("parameters").map(children) else {
         return false;
     };
-    let Some(body) = function.child_by_field_name("body").map(children) else {
+    let Some(body) = function.field("body").map(children) else {
         return false;
     };
     let mut array = None;
     let mut loop_node = None;
     for statement in body {
-        match statement.kind() {
+        match kind(statement) {
             "function_declaration" => {
                 if !ctx.proxies.iter().any(|p| {
                     p.scope == (function.start_byte(), function.end_byte())
                         && Some(p.name.as_str())
-                            == statement
-                                .child_by_field_name("name")
-                                .and_then(|n| text(n, source))
+                            == statement.field("name").and_then(|n| text(n, source))
                 }) {
                     return false;
                 }
@@ -596,7 +665,7 @@ fn rotation_shape(
                     let Some((name, value)) = declaration(var) else {
                         return false;
                     };
-                    if value.kind() == "object"
+                    if kind(value) == "object"
                         && ctx
                             .objects
                             .iter()
@@ -610,13 +679,11 @@ fn rotation_shape(
                     }) {
                         continue;
                     }
-                    if value.kind() == "call_expression"
-                        && value
-                            .child_by_field_name("function")
-                            .and_then(|n| text(n, source))
+                    if kind(value) == "call_expression"
+                        && value.field("function").and_then(|n| text(n, source))
                             == parameters.first().and_then(|p| text(*p, source))
                         && value
-                            .child_by_field_name("arguments")
+                            .field("arguments")
                             .is_some_and(|n| children(n).is_empty())
                         && array.is_none()
                     {
@@ -637,10 +704,7 @@ fn rotation_shape(
     let (Some(array), Some(loop_node)) = (array, loop_node) else {
         return false;
     };
-    let Some(test) = loop_node
-        .child_by_field_name("condition")
-        .and_then(|n| text(n, source))
-    else {
+    let Some(test) = loop_node.field("condition").and_then(|n| text(n, source)) else {
         return false;
     };
     if !matches!(
@@ -652,16 +716,16 @@ fn rotation_shape(
     ) {
         return false;
     }
-    let Some(loop_body) = loop_node.child_by_field_name("body").map(children) else {
+    let Some(loop_body) = loop_node.field("body").map(children) else {
         return false;
     };
     let &[trial] = loop_body.as_slice() else {
         return false;
     };
-    if trial.kind() != "try_statement" {
+    if kind(trial) != "try_statement" {
         return false;
     }
-    let Some(try_body) = trial.child_by_field_name("body").map(children) else {
+    let Some(try_body) = trial.field("body").map(children) else {
         return false;
     };
     let &[computation, branch] = try_body.as_slice() else {
@@ -669,31 +733,31 @@ fn rotation_shape(
     };
     if !matches!(children(computation).as_slice(), &[declarator]
         if declarator
-            .child_by_field_name("value")
+            .field("value")
             .is_some_and(|n| n.byte_range() == checksum.byte_range()))
     {
         return false;
     }
-    if branch.kind() != "if_statement"
+    if kind(branch) != "if_statement"
         || branch
-            .child_by_field_name("condition")
+            .field("condition")
             .is_none_or(|n| unwrap(n).byte_range() != condition.byte_range())
         || branch
-            .child_by_field_name("consequence")
-            .is_none_or(|n| unwrap(n).kind() != "break_statement")
+            .field("consequence")
+            .is_none_or(|n| kind(unwrap(n)) != "break_statement")
         || branch
-            .child_by_field_name("alternative")
+            .field("alternative")
             .is_none_or(|n| !rotate_call(n, array, source))
     {
         return false;
     }
     let Some(catch) = children(trial)
         .into_iter()
-        .find(|n| n.kind() == "catch_clause")
+        .find(|n| kind(*n) == "catch_clause")
     else {
         return false;
     };
-    let Some(catch_body) = catch.child_by_field_name("body").map(children) else {
+    let Some(catch_body) = catch.field("body").map(children) else {
         return false;
     };
     matches!(catch_body.as_slice(), &[only] if rotate_call(only, array, source))
@@ -708,20 +772,24 @@ enum ReductionRegion {
     },
 }
 impl ReductionRegion {
-    fn allows(self, node: Node<'_>) -> bool {
+    fn allows<'a>(self, parents: &Parents<'a>, node: Node<'a>) -> bool {
         match self {
             Self::Whole => true,
             Self::ImmediatePrefix {
                 owner,
                 after,
                 before,
-            } => node.start_byte() >= after && node.end_byte() <= before && scope(node) == owner,
+            } => {
+                node.start_byte() >= after
+                    && node.end_byte() <= before
+                    && scope(parents, node) == owner
+            }
         }
     }
 }
 fn table_reference_region(
     ctx: &Context<'_>,
-    all: &[Node<'_>],
+    nodes: &Nodes<'_>,
     rotator: Span,
 ) -> Option<ReductionRegion> {
     let d = ctx.decoders.get(ctx.active)?;
@@ -738,17 +806,17 @@ fn table_reference_region(
             .push(decoder);
         alias_values.extend(decoder.alias_value);
     }
-    for &n in all {
-        if n.kind() != "identifier" {
+    for &n in &nodes.scoping {
+        if kind(n) != "identifier" {
             continue;
         }
         let Some(decoders) = text(n, ctx.source).and_then(|name| sharing.get(name)) else {
             continue;
         };
         let called = || {
-            n.parent().is_some_and(|p| {
-                p.kind() == "call_expression"
-                    && p.child_by_field_name("function")
+            ctx.scopes.parent(n).is_some_and(|p| {
+                kind(p) == "call_expression"
+                    && p.field("function")
                         .is_some_and(|f| f.byte_range() == n.byte_range())
             })
         };
@@ -764,11 +832,11 @@ fn table_reference_region(
             return None;
         }
     }
-    let unsafe_refs: Vec<_> = all
+    let unsafe_refs: Vec<_> = starting_within(&nodes.scoping, table.scope)
         .iter()
         .copied()
         .filter(|n| {
-            n.kind() == "identifier"
+            kind(*n) == "identifier"
                 && covers(table.scope, n.start_byte())
                 && text(*n, ctx.source) == Some(table.name.as_str())
         })
@@ -776,9 +844,11 @@ fn table_reference_region(
             // A simple parameter declaration is not an array escape. A direct body
             // function declaration with the same name shadows it; normal binding
             // resolution still controls every reduced call in the body.
-            let owner_parameter = n.parent().is_some_and(|p| {
-                p.kind() == "formal_parameters"
-                    && p.parent()
+            let owner_parameter = ctx.scopes.parent(*n).is_some_and(|p| {
+                kind(p) == "formal_parameters"
+                    && ctx
+                        .scopes
+                        .parent(p)
                         .is_some_and(|f| (f.start_byte(), f.end_byte()) == table.scope)
             });
             !owner_parameter
@@ -796,34 +866,37 @@ fn table_reference_region(
     // array is then no longer proved immutable for nested callbacks. Recover
     // only immediate owner expressions after the direct checksum rotation and
     // before that return. Every deferred function body remains untouched.
-    let owner = all
+    let owner = nodes
+        .functions
         .iter()
         .copied()
         .find(|n| is_function(*n) && (n.start_byte(), n.end_byte()) == table.scope)?;
-    let body = owner.child_by_field_name("body")?;
+    let body = owner.field("body")?;
     let returned = children(body)
         .into_iter()
-        .rfind(|n| n.kind() != "comment")?;
-    if returned.kind() != "return_statement"
+        .rfind(|n| kind(*n) != "comment")?;
+    if kind(returned) != "return_statement"
         || !unsafe_refs
             .iter()
             .all(|n| returned.start_byte() <= n.start_byte() && n.end_byte() <= returned.end_byte())
     {
         return None;
     }
-    let mut rotation_call = all
+    let mut rotation_call = nodes
+        .expressions
         .iter()
         .copied()
-        .find(|n| (n.start_byte(), n.end_byte()) == rotator && n.kind() == "call_expression")?;
-    while let Some(parent) = rotation_call
-        .parent()
-        .filter(|n| n.kind() == "parenthesized_expression")
+        .find(|n| (n.start_byte(), n.end_byte()) == rotator && kind(*n) == "call_expression")?;
+    while let Some(parent) = ctx
+        .scopes
+        .parent(rotation_call)
+        .filter(|n| kind(*n) == "parenthesized_expression")
     {
         rotation_call = parent;
     }
-    let statement = rotation_call.parent()?;
-    if statement.kind() != "expression_statement"
-        || statement.parent() != Some(body)
+    let statement = ctx.scopes.parent(rotation_call)?;
+    if kind(statement) != "expression_statement"
+        || ctx.scopes.parent(statement) != Some(body)
         || rotator.1 > returned.start_byte()
     {
         return None;
@@ -840,44 +913,45 @@ struct Binding {
     scope: Span,
     declaration: usize,
 }
-fn visible_scope(mut node: Node<'_>) -> Span {
-    let is_var = node.kind() == "variable_declarator"
-        && node
-            .parent()
-            .is_some_and(|p| p.kind() == "variable_declaration");
-    while let Some(parent) = node.parent() {
-        node = parent;
-        if (is_var && scope_function(node))
-            || (!is_var && matches!(node.kind(), "statement_block" | "program"))
-        {
-            return (node.start_byte(), node.end_byte());
+/// Where the binding `node` declares is visible: the enclosing function
+/// for `var`, else the enclosing block.
+fn visible_scope<'a>(parents: &Parents<'a>, node: Node<'a>) -> Span {
+    let Some(up) = parents.get(&node.id()) else {
+        return (0, usize::MAX);
+    };
+    if kind(node) == "variable_declarator" && kind(up.parent) == "variable_declaration" {
+        if up.in_function {
+            up.scope
+        } else {
+            (0, usize::MAX)
         }
+    } else {
+        up.block
     }
-    (0, usize::MAX)
 }
-/// Assignments, updates and `for ... in/of` heads, by the names they write.
+/// The identifiers assignments, updates and `for ... in/of` heads write.
 type Writes<'a> = HashMap<&'a str, Vec<Node<'a>>>;
 fn identifier_writes(
     writes: &Writes<'_>,
     name: &str,
     visible: Span,
     expected: usize,
-    bindings: &HashMap<String, Vec<Binding>>,
+    scopes: &Scopes<'_>,
     allowed: Option<usize>,
 ) -> bool {
     writes.get(name).into_iter().flatten().any(|n| {
         Some(n.start_byte()) != allowed
             && covers(visible, n.start_byte())
-            && resolves_at(bindings, name, n.start_byte(), expected)
+            && scopes.resolves(name, n.start_byte(), expected)
     })
 }
-/// Every identifier write, keyed by name, for [`identifier_writes`].
+/// Every identifier write target, keyed by name, for [`identifier_writes`].
 /// Destructuring writes each bound name; property targets write none.
 fn write_nodes<'a>(all: &[Node<'a>], source: &'a str) -> Option<Writes<'a>> {
     let mut out: Writes<'a> = HashMap::new();
     for &n in all {
         if !matches!(
-            n.kind(),
+            kind(n),
             "assignment_expression"
                 | "augmented_assignment_expression"
                 | "update_expression"
@@ -885,21 +959,17 @@ fn write_nodes<'a>(all: &[Node<'a>], source: &'a str) -> Option<Writes<'a>> {
         ) {
             continue;
         }
-        let Some(target) = n
-            .child_by_field_name("left")
-            .or_else(|| n.child_by_field_name("argument"))
-            .map(unwrap)
-        else {
+        let Some(target) = n.field("left").or_else(|| n.field("argument")).map(unwrap) else {
             continue;
         };
-        let names = if matches!(target.kind(), "array_pattern" | "object_pattern") {
+        let names = if matches!(kind(target), "array_pattern" | "object_pattern") {
             pattern_bindings(target)?
         } else {
             vec![target]
         };
         for name in names {
-            if let Some(name) = text(name, source) {
-                out.entry(name).or_default().push(n);
+            if let Some(text) = text(name, source) {
+                out.entry(text).or_default().push(name);
             }
         }
     }
@@ -930,30 +1000,38 @@ fn parse_number(s: &str) -> Option<f64> {
         ("0B", 2),
     ] {
         if let Some(v) = s.strip_prefix(p) {
-            return u64::from_str_radix(v, radix).ok().map(|n| n as f64);
+            return radix_value(v, radix);
         }
+    }
+    // `010` is octal in sloppy mode and `019` decimal: decline both.
+    if s.len() > 1 && s.starts_with('0') && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
     }
     s.parse().ok()
 }
-fn parse_int(s: &str) -> Option<f64> {
-    if !s.is_ascii() {
-        return None;
-    }
-    let s = s.trim_start();
+/// ECMAScript `parseInt` with no radix: `NaN`, not failure, when no digits
+/// lead, as JavaScript computes it.
+fn parse_int(s: &str) -> f64 {
+    let s = s.trim_start_matches(js_space);
     let (sign, s) = if let Some(s) = s.strip_prefix('-') {
         (-1., s)
     } else {
         (1., s.strip_prefix('+').unwrap_or(s))
     };
-    let (radix, s) = if s.starts_with("0x") || s.starts_with("0X") {
-        (16, &s[2..])
-    } else {
-        (10, s)
+    let (radix, s) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(s) => (16, s),
+        None => (10, s),
     };
-    let digits: String = s.chars().take_while(|c| c.is_digit(radix)).collect();
-    u64::from_str_radix(&digits, radix)
-        .ok()
-        .map(|v| sign * v as f64)
+    let digits = s
+        .find(|c: char| !c.is_digit(radix))
+        .map_or(s, |end| s.get(..end).unwrap_or_default());
+    // Decimal parsing rounds correctly at any length.
+    let value = if radix == 10 {
+        digits.parse().ok()
+    } else {
+        radix_value(digits, radix)
+    };
+    sign * value.unwrap_or(f64::NAN)
 }
 fn base64_text(encoded: &str) -> Option<String> {
     let mut mapped = Vec::with_capacity(encoded.len());
@@ -989,43 +1067,262 @@ fn rc4(cipher: &str, key: &str) -> Option<String> {
     }
     String::from_utf16(&out).ok()
 }
-// Keep ambiguous references in the immutability audit, while ignoring a
-// definite inner binding with the same spelling.
-fn may_resolve_at(
-    bindings: &HashMap<String, Vec<Binding>>,
-    name: &str,
-    at: usize,
-    declaration: usize,
-) -> bool {
-    let Some(bindings) = bindings.get(name) else {
-        return false;
-    };
-    let selected: Vec<_> = bindings.iter().filter(|b| covers(b.scope, at)).collect();
-    let Some(width) = selected.iter().map(|b| b.scope.1 - b.scope.0).min() else {
-        return false;
-    };
-    selected
-        .iter()
-        .filter(|b| b.scope.1 - b.scope.0 == width)
-        .any(|b| b.declaration == declaration)
+/// A named node's parent and nearest enclosing scopes, found top-down once.
+/// `Node::parent` searches down from the root on every call, so walking up
+/// a deep tree with it, or to a distant scope at all, is quadratic.
+#[derive(Clone, Copy)]
+struct Up<'a> {
+    parent: Node<'a>,
+    /// The nearest enclosing function or program; see [`scope`].
+    scope: Span,
+    /// Whether that is a function rather than the program.
+    in_function: bool,
+    /// The nearest enclosing statement block or program.
+    block: Span,
 }
-fn resolves_at(
-    bindings: &HashMap<String, Vec<Binding>>,
-    name: &str,
-    at: usize,
-    declaration: usize,
-) -> bool {
-    let Some(bindings) = bindings.get(name) else {
-        return false;
+/// Hashes the integer keys of the per-node maps (node ids, byte offsets)
+/// with a multiply and rotate; SipHash dominated decoding large files.
+/// These keys are heap addresses and offsets below 4 MiB, not values a
+/// sample chooses freely, and the rotate spreads aligned ones over buckets.
+#[derive(Default)]
+struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+/// A map keyed by node ids, byte offsets or spans.
+type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+/// [`Up`] for every named node, by node id.
+type Parents<'a> = IdMap<usize, Up<'a>>;
+fn parent<'a>(parents: &Parents<'a>, n: Node<'a>) -> Option<Node<'a>> {
+    parents.get(&n.id()).map(|up| up.parent)
+}
+/// The nodes of a tree in preorder, all and by the kinds the passes visit,
+/// sorted once so no pass re-reads every node's kind.
+#[derive(Default)]
+struct Nodes<'a> {
+    all: Vec<Node<'a>>,
+    /// `variable_declarator`s.
+    declarators: Vec<Node<'a>>,
+    /// Function declarations and expressions, arrows and generators.
+    functions: Vec<Node<'a>>,
+    /// Assignments, updates and `for ... in/of` loops.
+    writes: Vec<Node<'a>>,
+    /// Calls, binary operations and member reads: the reducible kinds.
+    expressions: Vec<Node<'a>>,
+    /// Identifiers, and the scopes ([`Binding::scope`]) around them.
+    scoping: Vec<Node<'a>>,
+}
+/// Every node under `root`, and [`Up`] for the named ones, from one cursor
+/// walk, or `None` past [`MAX_NODES`].
+fn index(root: Node<'_>) -> Option<(Nodes<'_>, Parents<'_>)> {
+    // What a node passes to its children: itself as parent, and its
+    // enclosing scopes, replaced by itself when it is one.
+    fn inner<'a>(n: Node<'a>, kind: &str, up: Up<'a>) -> Up<'a> {
+        let span = (n.start_byte(), n.end_byte());
+        let program = kind == "program";
+        let function = scope_function_kind(kind);
+        Up {
+            parent: n,
+            scope: if function || program { span } else { up.scope },
+            in_function: function || (!program && up.in_function),
+            block: if program || kind == "statement_block" {
+                span
+            } else {
+                up.block
+            },
+        }
+    }
+    let count = root.descendant_count();
+    if count > MAX_NODES {
+        return None;
+    }
+    let mut nodes = Nodes {
+        all: Vec::with_capacity(count),
+        ..Nodes::default()
     };
-    let selected: Vec<_> = bindings.iter().filter(|b| covers(b.scope, at)).collect();
-    let Some(width) = selected.iter().map(|b| b.scope.1 - b.scope.0).min() else {
-        return false;
+    let mut parents = Parents::default();
+    let outside = Up {
+        parent: root,
+        scope: (0, usize::MAX),
+        in_function: false,
+        block: (0, usize::MAX),
     };
-    selected
-        .iter()
-        .filter(|b| b.scope.1 - b.scope.0 == width)
-        .all(|b| b.declaration == declaration)
+    // What each open ancestor of the cursor passes down, outermost first.
+    let mut path: Vec<Up<'_>> = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let n = cursor.node();
+        nodes.all.push(n);
+        let up = path.last().copied();
+        let named = n.is_named();
+        let kind = if named { kind(n) } else { "" };
+        if named {
+            if let Some(up) = up {
+                parents.insert(n.id(), up);
+            }
+            let list = match kind {
+                "variable_declarator" => Some(&mut nodes.declarators),
+                "assignment_expression"
+                | "augmented_assignment_expression"
+                | "update_expression"
+                | "for_in_statement" => Some(&mut nodes.writes),
+                "call_expression"
+                | "binary_expression"
+                | "member_expression"
+                | "subscript_expression" => Some(&mut nodes.expressions),
+                _ => None,
+            };
+            if let Some(list) = list {
+                list.push(n);
+            }
+            if scope_function_kind(kind) {
+                nodes.functions.push(n);
+            }
+            if scope_function_kind(kind)
+                || matches!(
+                    kind,
+                    "program"
+                        | "statement_block"
+                        | "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                )
+            {
+                nodes.scoping.push(n);
+            }
+        }
+        if cursor.goto_first_child() {
+            path.push(inner(n, kind, up.unwrap_or(outside)));
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some((nodes, parents));
+            }
+            path.pop();
+        }
+    }
+}
+/// A binding group: the names one scope binds, by scope and name.
+type Group<'a> = (Span, &'a str);
+/// Every reference resolved once to its binding group, the narrowest scope
+/// that binds its name. Scopes are syntax-node spans, so they nest, and one
+/// preorder walk with a binding stack per name resolves every reference in
+/// linear time; scanning all bindings per query costs `references x bindings`.
+struct Scopes<'a> {
+    parents: Parents<'a>,
+    /// The group of each bound reference, by the reference's start.
+    resolved: IdMap<usize, Group<'a>>,
+    /// The declarations in each group: several when a scope binds a name
+    /// more than once, as `var` and parameters may.
+    declarations: HashMap<Group<'a>, Vec<usize>>,
+    /// The group each declaration belongs to.
+    groups: IdMap<usize, Group<'a>>,
+    /// The references resolved to each group.
+    uses: HashMap<Group<'a>, Vec<Node<'a>>>,
+}
+fn reference(n: Node<'_>) -> bool {
+    matches!(
+        kind(n),
+        "identifier" | "shorthand_property_identifier" | "shorthand_property_identifier_pattern"
+    )
+}
+impl<'a> Scopes<'a> {
+    fn new(
+        all: &[Node<'a>],
+        parents: Parents<'a>,
+        bindings: &HashMap<&'a str, Vec<Binding>>,
+        source: &'a str,
+    ) -> Self {
+        let mut out = Self {
+            parents,
+            resolved: IdMap::default(),
+            declarations: HashMap::new(),
+            groups: IdMap::default(),
+            uses: HashMap::new(),
+        };
+        let mut by_scope: IdMap<Span, Vec<&'a str>> = IdMap::default();
+        for (&name, list) in bindings {
+            for b in list {
+                let declarations = out.declarations.entry((b.scope, name)).or_default();
+                if declarations.is_empty() {
+                    by_scope.entry(b.scope).or_default().push(name);
+                }
+                declarations.push(b.declaration);
+                out.groups.insert(b.declaration, (b.scope, name));
+            }
+        }
+        let mut stacks: HashMap<&str, Vec<Span>> = HashMap::new();
+        let enter = |span: Span, stacks: &mut HashMap<&'a str, Vec<Span>>| {
+            for &name in by_scope.get(&span).into_iter().flatten() {
+                stacks.entry(name).or_default().push(span);
+            }
+        };
+        // Top-level `var` and function bindings have no enclosing node.
+        let mut open = vec![(0, usize::MAX)];
+        enter((0, usize::MAX), &mut stacks);
+        for &n in all {
+            let span = (n.start_byte(), n.end_byte());
+            while let Some(&top) = open.last()
+                && !(top.0 <= span.0 && span.1 <= top.1)
+            {
+                open.pop();
+                for &name in by_scope.get(&top).into_iter().flatten() {
+                    stacks.get_mut(name).and_then(Vec::pop);
+                }
+            }
+            if span.0 < span.1 && open.last() != Some(&span) && by_scope.contains_key(&span) {
+                enter(span, &mut stacks);
+                open.push(span);
+            }
+            if span.0 == span.1 || !reference(n) {
+                continue;
+            }
+            if let Some(name) = text(n, source)
+                && let Some(&scope) = stacks.get(name).and_then(|s| s.last())
+            {
+                out.uses.entry((scope, name)).or_default().push(n);
+                out.resolved.insert(span.0, (scope, name));
+            }
+        }
+        out
+    }
+    fn parent(&self, n: Node<'a>) -> Option<Node<'a>> {
+        parent(&self.parents, n)
+    }
+    /// The group of the reference to `name` starting at `at`.
+    fn group(&self, name: &str, at: usize) -> Option<&Group<'a>> {
+        self.resolved.get(&at).filter(|(_, n)| *n == name)
+    }
+    /// Whether the reference to `name` starting at `at` is bound at all.
+    fn bound(&self, name: &str, at: usize) -> bool {
+        self.group(name, at).is_some()
+    }
+    /// Whether the reference to `name` at `at` is certainly `declaration`.
+    fn resolves(&self, name: &str, at: usize, declaration: usize) -> bool {
+        self.group(name, at)
+            .and_then(|g| self.declarations.get(g))
+            .is_some_and(|d| d.as_slice() == [declaration])
+    }
+    // Keep ambiguous references in the immutability audit, while ignoring a
+    // definite inner binding with the same spelling.
+    fn may_resolve(&self, name: &str, at: usize, declaration: usize) -> bool {
+        self.group(name, at)
+            .is_some_and(|g| self.groups.get(&declaration) == Some(g))
+    }
 }
 /// The `items` called `name`, in order, through a position index.
 fn named<'s, T>(
@@ -1041,6 +1338,10 @@ fn named<'s, T>(
 }
 impl<'a> Context<'a> {
     fn index(&mut self) {
+        self.object_names.clear();
+        for (i, o) in self.objects.iter().enumerate() {
+            self.object_names.entry(o.name.clone()).or_default().push(i);
+        }
         self.proxy_names.clear();
         for (i, p) in self.proxies.iter().enumerate() {
             self.proxy_names.entry(p.name.clone()).or_default().push(i);
@@ -1054,41 +1355,53 @@ impl<'a> Context<'a> {
         }
     }
     fn resolves(&self, name: &str, at: usize, declaration: usize) -> bool {
-        resolves_at(&self.bindings, name, at, declaration)
+        self.scopes.resolves(name, at, declaration)
     }
 
     fn member_value(
         &self,
         n: Node<'a>,
-        env: &HashMap<String, Val>,
+        env: &[(&str, Val)],
         depth: usize,
     ) -> Option<(Node<'a>, String)> {
         if let Some(value) = member(n, self.source) {
             return Some(value);
         }
-        if n.kind() == "subscript_expression" {
-            let key = self.eval(n.child_by_field_name("index")?, env, depth + 1)?;
+        if kind(n) == "subscript_expression" {
+            let key = self.eval(n.field("index")?, env, depth + 1)?;
             if let Value::String(key) = key.value {
-                return Some((n.child_by_field_name("object")?, key));
+                return Some((n.field("object")?, key));
             }
         }
         None
     }
 
-    fn eval(&self, n: Node<'a>, env: &HashMap<String, Val>, depth: usize) -> Option<Val> {
-        if depth > 48 || self.fuel.get() == 0 {
+    /// Take `cost` from the evaluation budget, or fail once it is spent.
+    fn spend(&self, cost: usize) -> Option<()> {
+        self.fuel.set(self.fuel.get().checked_sub(cost)?);
+        Some(())
+    }
+    /// The object `name` at the identifier `at` reads, if it is a proxy object.
+    fn object(&self, name: &str, at: usize) -> Option<&Object> {
+        named(&self.object_names, name, &self.objects)
+            .filter(|o| covers(o.visible, at) && self.resolves(name, at, o.declaration))
+            .min_by_key(|o| o.visible.1 - o.visible.0)
+    }
+    fn eval(&self, n: Node<'a>, env: &[(&str, Val)], depth: usize) -> Option<Val> {
+        if depth > 48 {
             return None;
         }
-        self.fuel.set(self.fuel.get() - 1);
+        self.spend(1)?;
         let raw = text(n, self.source)?;
-        match n.kind() {
+        let bound = |name: &str| env.iter().any(|(k, _)| *k == name);
+        match kind(n) {
             "number" => Some(Val::number(parse_number(raw)?)),
             "string" | "string_literal" => Some(Val::string(raw_string(n, self.source)?)),
-            "identifier" => env.get(raw).cloned(),
+            "identifier" => env.iter().find(|(k, _)| *k == raw).map(|(_, v)| v.clone()),
             "parenthesized_expression" => self.eval(n.named_child(0)?, env, depth + 1),
             "unary_expression" => {
-                let arg = self.eval(n.child_by_field_name("argument")?, env, depth + 1)?;
-                let op = text(n.child_by_field_name("operator")?, self.source)?;
+                let arg = self.eval(n.field("argument")?, env, depth + 1)?;
+                let op = text(n.field("operator")?, self.source)?;
                 let v = match op {
                     "-" => -arg.numeric(),
                     "+" => arg.numeric(),
@@ -1101,16 +1414,22 @@ impl<'a> Context<'a> {
                 })
             }
             "binary_expression" => {
-                let a = self.eval(n.child_by_field_name("left")?, env, depth + 1)?;
-                let b = self.eval(n.child_by_field_name("right")?, env, depth + 1)?;
-                let op = text(n.child_by_field_name("operator")?, self.source)?;
+                let a = self.eval(n.field("left")?, env, depth + 1)?;
+                let b = self.eval(n.field("right")?, env, depth + 1)?;
+                let op = text(n.field("operator")?, self.source)?;
                 let decoded = a.decoded || b.decoded;
                 if op == "+"
                     && (matches!(a.value, Value::String(_)) || matches!(b.value, Value::String(_)))
                 {
-                    let s = a.text() + &b.text();
-                    return (s.len() <= MAX_SOURCE).then_some(Val {
-                        value: Value::String(s),
+                    let (a, b) = (a.into_text(), b.into_text());
+                    let len = a.len() + b.len();
+                    // Copying is charged too, so a join chain stays linear.
+                    if len > MAX_SOURCE {
+                        return None;
+                    }
+                    self.spend(len / 64)?;
+                    return Some(Val {
+                        value: Value::String(a + &b),
                         decoded,
                     });
                 }
@@ -1136,32 +1455,26 @@ impl<'a> Context<'a> {
             "member_expression" | "subscript_expression" => {
                 let (object, key) = self.member_value(n, env, depth + 1)?;
                 let name = text(object, self.source)?;
-                if env.contains_key(name) {
+                if bound(name) {
                     return None;
                 }
-                self.objects
-                    .iter()
-                    .filter(|o| {
-                        o.name == name
-                            && covers(o.visible, n.start_byte())
-                            && self.resolves(name, n.start_byte(), o.declaration)
-                    })
-                    .min_by_key(|o| o.visible.1 - o.visible.0)?
+                self.object(name, object.start_byte())?
                     .fields
                     .get(&key)
                     .cloned()
             }
             "call_expression" => {
-                let function = n.child_by_field_name("function")?;
-                if function.kind() != "identifier" {
+                let function = n.field("function")?;
+                if kind(function) != "identifier" {
                     return None;
                 }
                 let name = text(function, self.source)?;
-                if env.contains_key(name) {
+                if bound(name) {
                     return None;
                 }
+                let at = function.start_byte();
                 let mut args = Vec::new();
-                for a in children(n.child_by_field_name("arguments")?) {
+                for a in children(n.field("arguments")?) {
                     args.push(self.eval(a, env, depth + 1)?);
                 }
                 // A checksum can mix plain Base64 and RC4 lookups into the
@@ -1171,12 +1484,11 @@ impl<'a> Context<'a> {
                 let d = named(&self.decoder_names, name, &self.decoders).find(|d| {
                     Some(d.table) == active_table
                         && d.name == name
-                        && covers(d.visible, n.start_byte())
-                        && n.start_byte() >= d.available_at
-                        && self.resolves(name, n.start_byte(), d.binding)
+                        && covers(d.visible, at)
+                        && at >= d.available_at
+                        && self.resolves(name, at, d.binding)
                 });
-                if d.is_some() {
-                    let d = d?;
+                if let Some(d) = d {
                     let index = args.first()?.numeric() - d.offset;
                     if !index.is_finite() || index < 0. || index.fract() != 0. {
                         return None;
@@ -1197,6 +1509,7 @@ impl<'a> Context<'a> {
                         table.base64_strings.as_ref()?
                     };
                     let cipher = strings.get((index + self.rotation) % strings.len())?;
+                    self.spend(cipher.len() / 64)?;
                     let value = if d.rc4 {
                         rc4(cipher, &args.get(1)?.text())?
                     } else {
@@ -1208,60 +1521,42 @@ impl<'a> Context<'a> {
                     });
                 }
                 if name == "parseInt" {
-                    if args.len() != 1
-                        || self
-                            .bindings
-                            .get(name)
-                            .is_some_and(|bs| bs.iter().any(|b| covers(b.scope, n.start_byte())))
-                    {
+                    if args.len() != 1 || self.scopes.bound(name, at) {
                         return None;
                     }
                     let a = args.first()?;
                     return Some(Val {
-                        value: Value::Number(parse_int(&a.text())?),
+                        value: Value::Number(parse_int(&a.text())),
                         decoded: a.decoded,
                     });
                 }
                 let p = named(&self.proxy_names, name, &self.proxies)
                     .filter(|p| {
                         p.name == name
-                            && covers(p.visible, n.start_byte())
-                            && self.resolves(name, n.start_byte(), p.binding)
+                            && covers(p.visible, at)
+                            && self.resolves(name, at, p.binding)
                     })
                     .min_by_key(|p| p.visible.1 - p.visible.0)?;
                 if args.len() != p.parameters.len() {
                     return None;
                 }
-                let env = p.parameters.iter().cloned().zip(args).collect();
+                let env: Vec<_> = p.parameters.iter().map(String::as_str).zip(args).collect();
                 self.eval(p.result, &env, depth + 1)
             }
             _ => None,
         }
     }
 }
+/// The nodes of `all`, a preorder walk and so sorted by start, that start
+/// within `span`: a contiguous run found by binary search.
+fn starting_within<'n, 'a>(all: &'n [Node<'a>], span: Span) -> &'n [Node<'a>] {
+    let from = all.partition_point(|n| n.start_byte() < span.0);
+    let to = all.partition_point(|n| n.start_byte() < span.1);
+    all.get(from..to).unwrap_or_default()
+}
+#[cfg(test)]
 fn nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
-    let mut out = Vec::new();
-    let mut cursor = root.walk();
-    loop {
-        out.push(cursor.node());
-        if out.len() > MAX_NODES {
-            return None;
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        if cursor.goto_next_sibling() {
-            continue;
-        }
-        loop {
-            if !cursor.goto_parent() {
-                return Some(out);
-            }
-            if cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
+    index(root).map(|(nodes, _)| nodes.all)
 }
 /// The identifiers a binding or assignment pattern declares or writes.
 /// Default values, computed keys and property targets (`[o[k]] = v`) are
@@ -1273,12 +1568,12 @@ fn pattern_bindings(pattern: Node<'_>) -> Option<Vec<Node<'_>>> {
         if out.len() + pending.len() > MAX_NODES {
             return None;
         }
-        match n.kind() {
+        match kind(n) {
             "identifier" | "shorthand_property_identifier_pattern" => out.push(n),
             "assignment_pattern" | "object_assignment_pattern" => {
-                pending.extend(n.child_by_field_name("left"));
+                pending.extend(n.field("left"));
             }
-            "pair_pattern" => pending.extend(n.child_by_field_name("value")),
+            "pair_pattern" => pending.extend(n.field("value")),
             "member_expression" | "subscript_expression" => {}
             _ => {
                 let mut cursor = n.walk();
@@ -1289,13 +1584,10 @@ fn pattern_bindings(pattern: Node<'_>) -> Option<Vec<Node<'_>>> {
     Some(out)
 }
 fn declaration(n: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    if n.kind() != "variable_declarator" {
+    if kind(n) != "variable_declarator" {
         return None;
     }
-    Some((
-        n.child_by_field_name("name")?,
-        n.child_by_field_name("value")?,
-    ))
+    Some((n.field("name")?, n.field("value")?))
 }
 /// The self-redefining reader `function D(a, b) { const t = T(); return D =
 /// function (i, k) { ... }, D(a, b); }`: its table read, the replacement
@@ -1310,47 +1602,47 @@ fn lazy_reader<'a>(
     let &[read, result] = statements else {
         return None;
     };
-    if !matches!(read.kind(), "lexical_declaration" | "variable_declaration")
-        || result.kind() != "return_statement"
+    if !matches!(kind(read), "lexical_declaration" | "variable_declaration")
+        || kind(result) != "return_statement"
         || parameters.is_empty()
     {
         return None;
     }
     let sequence = unwrap(result.named_child(0)?);
-    if sequence.kind() != "sequence_expression" {
+    if kind(sequence) != "sequence_expression" {
         return None;
     }
     let &[assignment, call] = children(sequence).as_slice() else {
         return None;
     };
     let (assignment, call) = (unwrap(assignment), unwrap(call));
-    let reader = unwrap(assignment.child_by_field_name("right")?);
-    if assignment.kind() != "assignment_expression"
-        || text(assignment.child_by_field_name("left")?, source) != Some(name)
-        || reader.kind() != "function_expression"
-        || reader.child_by_field_name("name").is_some()
+    let reader = unwrap(assignment.field("right")?);
+    if kind(assignment) != "assignment_expression"
+        || text(assignment.field("left")?, source) != Some(name)
+        || kind(reader) != "function_expression"
+        || reader.field("name").is_some()
         || text(reader, source)?.trim_start().starts_with("async")
-        || call.kind() != "call_expression"
-        || text(call.child_by_field_name("function")?, source) != Some(name)
+        || kind(call) != "call_expression"
+        || text(call.field("function")?, source) != Some(name)
     {
         return None;
     }
-    let forwarded = children(call.child_by_field_name("arguments")?);
+    let forwarded = children(call.field("arguments")?);
     if forwarded.len() != parameters.len()
         || !forwarded
             .iter()
             .zip(parameters)
-            .all(|(a, p)| a.kind() == "identifier" && text(*a, source) == Some(p.as_str()))
+            .all(|(a, p)| kind(*a) == "identifier" && text(*a, source) == Some(p.as_str()))
     {
         return None;
     }
     Some((read, reader, assignment.start_byte()))
 }
 fn is_function(n: Node<'_>) -> bool {
-    matches!(n.kind(), "function_declaration" | "function_expression")
+    matches!(kind(n), "function_declaration" | "function_expression")
 }
 fn function_name(n: Node<'_>, source: &str) -> Option<String> {
-    Some(text(n.child_by_field_name("name")?, source)?.to_owned())
+    Some(text(n.field("name")?, source)?.to_owned())
 }
 
 /// Whether `source` spells a self-caching producer's tail, `T = function ()
@@ -1433,46 +1725,29 @@ fn producer_at(bytes: &[u8], at: usize) -> bool {
 }
 /// The string tables held by self-caching producers, `function T() { const
 /// a = ['...', ...]; T = function () { return a; }; return T(); }`.
-fn tables(root: Node<'_>, source: &str) -> Vec<Table> {
-    let array = root.language().id_for_node_kind("array", true);
+fn tables<'a>(all: &[Node<'a>], parents: &Parents<'a>, source: &str) -> Vec<Table> {
     let mut out = Vec::new();
-    let mut cursor = root.walk();
-    let mut visited = 0usize;
-    loop {
-        let value = cursor.node();
-        visited += 1;
-        if visited > MAX_NODES || out.len() > 8 {
-            return Vec::new();
-        }
-        if !(cursor.goto_first_child() || cursor.goto_next_sibling()) {
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    return out;
-                }
-            }
-        }
-        if value.kind_id() != array || value.named_child_count() < 20 {
-            continue;
-        }
-        let Some((name, value)) = value.parent().and_then(declaration) else {
+    for &f in all.iter().filter(|n| is_function(**n)) {
+        let Some(body) = f.field("body").map(children) else {
             continue;
         };
+        let Some(&first) = body.first() else {
+            continue;
+        };
+        let &[declarator] = children(first).as_slice() else {
+            continue;
+        };
+        let Some((name, value)) = declaration(declarator) else {
+            continue;
+        };
+        if kind(value) != "array" || value.named_child_count() < 20 {
+            continue;
+        }
         let entries = children(value);
         if !(20..=MAX_TABLE).contains(&entries.len()) {
             continue;
         }
-        let Some(f) = value
-            .parent()
-            .and_then(|n| n.parent())
-            .and_then(|n| n.parent())
-            .and_then(|n| n.parent())
-            .filter(|f| is_function(*f))
-        else {
-            continue;
-        };
-        let (Some(fn_name), Some(binding)) =
-            (function_name(f, source), f.child_by_field_name("name"))
-        else {
+        let (Some(fn_name), Some(binding)) = (function_name(f, source), f.field("name")) else {
             continue;
         };
         if !table_producer(f, name, source) {
@@ -1485,15 +1760,19 @@ fn tables(root: Node<'_>, source: &str) -> Vec<Table> {
             let base64_strings = strings.iter().map(|s| base64_text(s)).collect();
             out.push(Table {
                 binding: binding.start_byte(),
-                visible: visible_scope(f),
+                visible: visible_scope(parents, f),
                 function: (f.start_byte(), f.end_byte()),
                 name: fn_name,
-                scope: scope(f),
+                scope: scope(parents, f),
                 strings,
                 base64_strings,
             });
+            if out.len() > 8 {
+                return Vec::new();
+            }
         }
     }
+    out
 }
 /// Whether [`decode`] could accept `source`: its textual gates, in one
 /// linear scan, so a caller can skip parsing a source it would reject.
@@ -1513,20 +1792,52 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     if !worth_parsing(source) {
         return None;
     }
+    if *tree.language() != *JAVASCRIPT {
+        return None;
+    }
+    let (nodes, parents) = index(tree.root_node())?;
+    let all = nodes.all.as_slice();
     // The table producer is the structural gate: everything after it costs
-    // as much as the parse, so ordinary sources stop here.
-    let tables = tables(tree.root_node(), source);
+    // much more than this walk, so ordinary sources stop here.
+    let tables = tables(&nodes.functions, &parents, source);
     if tables.is_empty() || tables.len() > 8 {
         return None;
     }
-    let all = nodes(tree.root_node())?;
+    let mut bindings: HashMap<&str, Vec<Binding>> = HashMap::new();
+    for &n in nodes.declarators.iter().chain(&nodes.functions) {
+        if matches!(kind(n), "variable_declarator" | "function_declaration")
+            && let Some(name) = n.field("name")
+        {
+            let scope = visible_scope(&parents, n);
+            for binding in &pattern_bindings(name)? {
+                if let Some(name) = text(*binding, source) {
+                    bindings.entry(name).or_default().push(Binding {
+                        scope,
+                        declaration: binding.start_byte(),
+                    });
+                }
+            }
+        }
+        if scope_function(n)
+            && let Some(parameters) = n.field("parameters").or_else(|| n.field("parameter"))
+        {
+            for binding in &pattern_bindings(parameters)? {
+                if let Some(name) = text(*binding, source) {
+                    bindings.entry(name).or_default().push(Binding {
+                        scope: (n.start_byte(), n.end_byte()),
+                        declaration: binding.start_byte(),
+                    });
+                }
+            }
+        }
+    }
     let mut ctx = Context {
         source,
-        references: HashMap::new(),
-        bindings: HashMap::new(),
+        scopes: Scopes::new(&nodes.scoping, parents, &bindings, source),
         tables,
         objects: Vec::new(),
         proxies: Vec::new(),
+        object_names: HashMap::new(),
         proxy_names: HashMap::new(),
         decoder_names: HashMap::new(),
         decoders: Vec::new(),
@@ -1534,54 +1845,9 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         rotation: 0,
         fuel: Cell::new(MAX_FUEL),
     };
-    for &n in &all {
-        if matches!(
-            n.kind(),
-            "identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) && let Some(name) = text(n, source)
-        {
-            ctx.references.entry(name.to_owned()).or_default().push(n);
-        }
-    }
-    for &n in &all {
-        if matches!(n.kind(), "variable_declarator" | "function_declaration")
-            && let Some(name) = n.child_by_field_name("name")
-        {
-            for binding in &pattern_bindings(name)? {
-                if let Some(name) = text(*binding, source) {
-                    ctx.bindings
-                        .entry(name.to_owned())
-                        .or_default()
-                        .push(Binding {
-                            scope: visible_scope(n),
-                            declaration: binding.start_byte(),
-                        });
-                }
-            }
-        }
-        if scope_function(n)
-            && let Some(parameters) = n
-                .child_by_field_name("parameters")
-                .or_else(|| n.child_by_field_name("parameter"))
-        {
-            for binding in &pattern_bindings(parameters)? {
-                if let Some(name) = text(*binding, source) {
-                    ctx.bindings
-                        .entry(name.to_owned())
-                        .or_default()
-                        .push(Binding {
-                            scope: (n.start_byte(), n.end_byte()),
-                            declaration: binding.start_byte(),
-                        });
-                }
-            }
-        }
-    }
-    for &n in &all {
+    for &n in &nodes.declarators {
         if let Some((name, value)) = declaration(n) {
-            if value.kind() == "object" {
+            if kind(value) == "object" {
                 let fields = children(value);
                 if fields.is_empty() || fields.len() > 512 {
                     continue;
@@ -1589,19 +1855,15 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 let mut out = HashMap::new();
                 let mut valid = true;
                 for p in fields {
-                    let Some(k) = p.child_by_field_name("key") else {
+                    let Some(k) = p.field("key") else {
                         valid = false;
                         break;
                     };
-                    let Some(v) = p
-                        .child_by_field_name("value")
-                        .and_then(|v| ctx.eval(v, &HashMap::new(), 0))
-                    else {
+                    let Some(v) = p.field("value").and_then(|v| ctx.eval(v, &[], 0)) else {
                         valid = false;
                         break;
                     };
-                    let key = raw_string(k, source).or_else(|| text(k, source).map(str::to_owned));
-                    let Some(key) = key else {
+                    let Some(key) = property_key(k, source) else {
                         valid = false;
                         break;
                     };
@@ -1609,12 +1871,12 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 }
                 if valid && let Some(name) = text(name, source) {
                     ctx.objects.push(Object {
-                        visible: visible_scope(n),
+                        visible: visible_scope(&ctx.scopes.parents, n),
                         declaration: n
-                            .child_by_field_name("name")
+                            .field("name")
                             .map_or(n.start_byte(), |name| name.start_byte()),
                         name: name.to_owned(),
-                        scope: scope(n),
+                        scope: scope(&ctx.scopes.parents, n),
                         fields: out,
                         forwards: HashMap::new(),
                     });
@@ -1623,43 +1885,46 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         }
     }
     ctx.objects
-        .retain(|o| immutable_object(o, &ctx.references, &ctx.bindings, source));
+        .retain(|o| immutable_object(o, &ctx.scopes, source));
     if ctx.objects.len() > 4096 {
         return None;
     }
-    for &f in all.iter().filter(|n| is_function(**n)) {
+    ctx.index();
+    // Searched once: the source is up to 4 MiB and readers are many.
+    let uri_decoding = source.contains("decodeURIComponent");
+    for &f in nodes.functions.iter().filter(|n| is_function(**n)) {
         let Some(name) = function_name(f, source) else {
             continue;
         };
-        let Some(body) = f.child_by_field_name("body") else {
+        let Some(body) = f.field("body") else {
             continue;
         };
         let statements = children(body);
         let parameters: Vec<_> = f
-            .child_by_field_name("parameters")
+            .field("parameters")
             .map(children)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|p| {
-                (p.kind() == "identifier")
+                (kind(p) == "identifier")
                     .then(|| text(p, source).map(str::to_owned))
                     .flatten()
             })
             .collect();
         if statements.len() <= 2
             && let Some(last) = statements.last()
-            && last.kind() == "return_statement"
+            && kind(*last) == "return_statement"
             && let Some(result) = last.named_child(0)
-            && result.kind() == "call_expression"
+            && kind(result) == "call_expression"
         {
             let declarations = statements.split_last().map_or(&[][..], |(_, rest)| rest);
             let safe = declarations.iter().all(|d| {
                 children(*d).into_iter().all(|v| {
                     declaration(v).is_some_and(|(name, value)| {
-                        value.kind() == "object"
-                            && ctx.objects.iter().any(|o| {
-                                Some(o.name.as_str()) == text(name, source)
-                                    && o.scope == (f.start_byte(), f.end_byte())
+                        kind(value) == "object"
+                            && text(name, source).is_some_and(|name| {
+                                named(&ctx.object_names, name, &ctx.objects)
+                                    .any(|o| o.scope == (f.start_byte(), f.end_byte()))
                             })
                     })
                 })
@@ -1670,10 +1935,10 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                     .or_default()
                     .push(ctx.proxies.len());
                 ctx.proxies.push(Proxy {
-                    binding: f.child_by_field_name("name")?.start_byte(),
-                    visible: visible_scope(f),
+                    binding: f.field("name")?.start_byte(),
+                    visible: visible_scope(&ctx.scopes.parents, f),
                     name: name.clone(),
-                    scope: scope(f),
+                    scope: scope(&ctx.scopes.parents, f),
                     parameters: parameters.clone(),
                     result,
                 });
@@ -1685,21 +1950,18 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let (reader_parameters, read, reader_statements, self_write) = match &lazy {
             Some((read, reader, write)) => (
                 reader
-                    .child_by_field_name("parameters")
+                    .field("parameters")
                     .map(children)
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|p| {
-                        (p.kind() == "identifier")
+                        (kind(p) == "identifier")
                             .then(|| text(p, source).map(str::to_owned))
                             .flatten()
                     })
                     .collect(),
                 *read,
-                reader
-                    .child_by_field_name("body")
-                    .map(children)
-                    .unwrap_or_default(),
+                reader.field("body").map(children).unwrap_or_default(),
                 Some(*write),
             ),
             None => {
@@ -1722,7 +1984,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let Some(raw) = text(f, source) else {
             continue;
         };
-        let encoded = source.contains("decodeURIComponent")
+        let encoded = uri_decoding
             && raw.contains(ALPHABET)
             && raw.contains("fromCharCode")
             && raw.contains("indexOf")
@@ -1730,33 +1992,27 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let Some(assignment) = adjust.named_child(0) else {
             continue;
         };
-        if assignment.kind() != "assignment_expression" {
+        if kind(assignment) != "assignment_expression" {
             continue;
         }
-        let Some(left) = assignment.child_by_field_name("left") else {
+        let Some(left) = assignment.field("left") else {
             continue;
         };
         if text(left, source) != Some(index_name.as_str()) {
             continue;
         }
-        let Some(right) = assignment.child_by_field_name("right") else {
+        let Some(right) = assignment.field("right") else {
             continue;
         };
-        if right.kind() != "binary_expression"
-            || right
-                .child_by_field_name("operator")
-                .and_then(|n| text(n, source))
-                != Some("-")
-            || right
-                .child_by_field_name("left")
-                .and_then(|n| text(n, source))
-                != Some(index_name.as_str())
+        if kind(right) != "binary_expression"
+            || right.field("operator").and_then(|n| text(n, source)) != Some("-")
+            || right.field("left").and_then(|n| text(n, source)) != Some(index_name.as_str())
         {
             continue;
         }
         let Some(offset) = right
-            .child_by_field_name("right")
-            .and_then(|n| ctx.eval(n, &HashMap::new(), 0))
+            .field("right")
+            .and_then(|n| ctx.eval(n, &[], 0))
             .map(|v| v.numeric())
         else {
             continue;
@@ -1767,13 +2023,10 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let Some((table_binding, table_call)) = read.named_child(0).and_then(declaration) else {
             continue;
         };
-        if table_call.kind() != "call_expression" {
+        if kind(table_call) != "call_expression" {
             continue;
         }
-        let Some(table_fn) = table_call
-            .child_by_field_name("function")
-            .and_then(|n| text(n, source))
-        else {
+        let Some(table_fn) = table_call.field("function").and_then(|n| text(n, source)) else {
             continue;
         };
         let Some(table) = ctx.tables.iter().position(|t| {
@@ -1786,15 +2039,9 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let Some((_, lookup)) = lookup_statement.named_child(0).and_then(declaration) else {
             continue;
         };
-        if lookup.kind() != "subscript_expression"
-            || lookup
-                .child_by_field_name("object")
-                .and_then(|n| text(n, source))
-                != text(table_binding, source)
-            || lookup
-                .child_by_field_name("index")
-                .and_then(|n| text(n, source))
-                != Some(index_name.as_str())
+        if kind(lookup) != "subscript_expression"
+            || lookup.field("object").and_then(|n| text(n, source)) != text(table_binding, source)
+            || lookup.field("index").and_then(|n| text(n, source)) != Some(index_name.as_str())
         {
             continue;
         }
@@ -1803,7 +2050,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let plain = !encoded;
         if plain
             && !(matches!(tail, &[result]
-                if result.kind() == "return_statement"
+                if kind(result) == "return_statement"
                     && result.named_child(0).and_then(|n| text(n, source))
                         == lookup_statement
                             .named_child(0)
@@ -1812,7 +2059,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 && children(read).len() == 1
                 && children(lookup_statement).len() == 1
                 && table_call
-                    .child_by_field_name("arguments")
+                    .field("arguments")
                     .is_some_and(|args| children(args).is_empty()))
         {
             continue;
@@ -1833,16 +2080,15 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             fields: HashMap::new(),
             forwards: HashMap::new(),
         };
-        if !immutable_object(&table_object, &ctx.references, &ctx.bindings, source)
-            || all.iter().any(|n| {
-                covers(table_object.scope, n.start_byte())
-                    && n.kind() == "call_expression"
-                    && n.child_by_field_name("function")
+        let inside = starting_within(all, table_object.scope);
+        if !immutable_object(&table_object, &ctx.scopes, source)
+            || inside.iter().any(|n| {
+                kind(*n) == "call_expression"
+                    && n.field("function")
                         .and_then(|n| member(n, source))
                         .is_some_and(|(receiver, _)| {
                             text(receiver, source) == Some(table_object.name.as_str())
-                                && may_resolve_at(
-                                    &ctx.bindings,
+                                && ctx.scopes.may_resolve(
                                     &table_object.name,
                                     receiver.start_byte(),
                                     table_object.declaration,
@@ -1854,15 +2100,12 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         }
         let rc4 = raw.contains('^')
             && raw.contains("charCodeAt")
-            && all.iter().any(|n| {
-                covers((f.start_byte(), f.end_byte()), n.start_byte())
-                    && n.kind() == "binary_expression"
-                    && n.child_by_field_name("operator")
-                        .and_then(|op| text(op, source))
-                        == Some("%")
-                    && n.child_by_field_name("right")
-                        .and_then(|right| ctx.eval(right, &HashMap::new(), 0))
-                        .is_some_and(|v| (v.numeric() - 256.).abs() < f64::EPSILON)
+            && inside.iter().any(|n| {
+                kind(*n) == "binary_expression"
+                    && n.field("operator").and_then(|op| text(op, source)) == Some("%")
+                    && n.field("right")
+                        .and_then(|right| ctx.eval(right, &[], 0))
+                        .is_some_and(|v| v.numeric().to_bits() == 256f64.to_bits())
             });
         if !rc4 || reader_parameters.len() >= 2 {
             ctx.decoder_names
@@ -1870,8 +2113,8 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 .or_default()
                 .push(ctx.decoders.len());
             ctx.decoders.push(Decoder {
-                binding: f.child_by_field_name("name")?.start_byte(),
-                visible: visible_scope(f),
+                binding: f.field("name")?.start_byte(),
+                visible: visible_scope(&ctx.scopes.parents, f),
                 function: (f.start_byte(), f.end_byte()),
                 producer_call: (table_call.start_byte(), table_call.end_byte()),
                 name,
@@ -1885,17 +2128,16 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             });
         }
     }
-    let writes = write_nodes(&all, source)?;
-    ctx.proxies.retain(|p| {
-        !identifier_writes(&writes, &p.name, p.visible, p.binding, &ctx.bindings, None)
-    });
+    let writes = write_nodes(&nodes.writes, source)?;
+    ctx.proxies
+        .retain(|p| !identifier_writes(&writes, &p.name, p.visible, p.binding, &ctx.scopes, None));
     ctx.decoders.retain(|d| {
         !identifier_writes(
             &writes,
             &d.name,
             d.visible,
             d.binding,
-            &ctx.bindings,
+            &ctx.scopes,
             d.self_write,
         )
     });
@@ -1908,10 +2150,11 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     // it to unknown code is still an escape.
     let mut declared: std::collections::HashSet<usize> =
         ctx.decoders.iter().map(|d| d.binding).collect();
-    let candidates: Vec<_> = all
+    let candidates: Vec<_> = nodes
+        .declarators
         .iter()
         .copied()
-        .filter(|n| declaration(*n).is_some_and(|(_, value)| value.kind() == "identifier"))
+        .filter(|n| declaration(*n).is_some_and(|(_, value)| kind(value) == "identifier"))
         .collect();
     for _ in 0..8 {
         let mut changed = false;
@@ -1919,9 +2162,9 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             let Some((name, value)) = declaration(node) else {
                 continue;
             };
-            if !node.parent().is_some_and(|p| {
-                p.kind() == "variable_declaration"
-                    || (p.kind() == "lexical_declaration"
+            if !ctx.scopes.parent(node).is_some_and(|p| {
+                kind(p) == "variable_declaration"
+                    || (kind(p) == "lexical_declaration"
                         && text(p, source).is_some_and(|s| s.trim_start().starts_with("const ")))
             }) || declared.contains(&name.start_byte())
             {
@@ -1943,7 +2186,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 let mut alias = target;
                 alias_name.clone_into(&mut alias.name);
                 alias.binding = name.start_byte();
-                alias.visible = visible_scope(node);
+                alias.visible = visible_scope(&ctx.scopes.parents, node);
                 alias.alias_value = Some((value.start_byte(), value.end_byte()));
                 alias.available_at = node.end_byte();
                 alias.self_write = None;
@@ -1952,7 +2195,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                     &alias.name,
                     alias.visible,
                     alias.binding,
-                    &ctx.bindings,
+                    &ctx.scopes,
                     None,
                 ) {
                     declared.insert(alias.binding);
@@ -1986,12 +2229,16 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         let Some(table_name) = ctx.tables.get(table_index).map(|t| t.name.clone()) else {
             continue;
         };
-        for &call in all.iter().filter(|n| n.kind() == "call_expression") {
-            let Some(function) = call.child_by_field_name("function") else {
+        for &call in nodes
+            .expressions
+            .iter()
+            .filter(|n| kind(**n) == "call_expression")
+        {
+            let Some(function) = call.field("function") else {
                 continue;
             };
             let mut function = function;
-            while function.kind() == "parenthesized_expression" {
+            while kind(function) == "parenthesized_expression" {
                 let Some(n) = function.named_child(0) else {
                     break;
                 };
@@ -2000,7 +2247,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             if !is_function(function) {
                 continue;
             }
-            let Some(args) = call.child_by_field_name("arguments").map(children) else {
+            let Some(args) = call.field("arguments").map(children) else {
                 continue;
             };
             let &[table_arg, target_arg] = args.as_slice() else {
@@ -2015,9 +2262,11 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             if !ctx.resolves(&table.name, table_arg.start_byte(), table.binding) {
                 continue;
             }
-            let Some(target) = ctx
-                .eval(target_arg, &HashMap::new(), 0)
-                .map(|v| v.numeric())
+            // The loop compares with `===`: a string target never matches.
+            let Some(Val {
+                value: Value::Number(target),
+                ..
+            }) = ctx.eval(target_arg, &[], 0)
             else {
                 continue;
             };
@@ -2028,7 +2277,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             if attempts > 16 || ctx.fuel.get() == 0 {
                 return None;
             }
-            let Some(parameters) = function.child_by_field_name("parameters").map(children) else {
+            let Some(parameters) = function.field("parameters").map(children) else {
                 continue;
             };
             let &[_, local] = parameters.as_slice() else {
@@ -2037,27 +2286,36 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             let Some(local) = text(local, source) else {
                 continue;
             };
-            let Some(body) = function.child_by_field_name("body") else {
+            let Some(body) = function.field("body") else {
                 continue;
             };
-            let inside: Vec<_> = all
+            let inside: Vec<_> = starting_within(all, (body.start_byte(), body.end_byte()))
                 .iter()
                 .copied()
-                .filter(|n| n.start_byte() >= body.start_byte() && n.end_byte() <= body.end_byte())
+                .filter(|n| n.end_byte() <= body.end_byte())
                 .collect();
+            // The first declaration of each name, for the checksum lookup.
+            let mut declared = HashMap::new();
+            for n in &inside {
+                if let Some((name, value)) = declaration(*n)
+                    && let Some(name) = text(name, source)
+                {
+                    declared.entry(name).or_insert(value);
+                }
+            }
             // Require the characteristic array rotation, rather than finding an
             // arbitrary checksum coincidence elsewhere in the program.
             let rotates = inside.iter().any(|n| {
-                n.kind() == "call_expression"
-                    && n.child_by_field_name("function")
+                kind(*n) == "call_expression"
+                    && n.field("function")
                         .and_then(|f| member(f, source))
                         .is_some_and(|(receiver, key)| {
                             key == "push"
-                                && n.child_by_field_name("arguments")
+                                && n.field("arguments")
                                     .and_then(|a| a.named_child(0))
                                     .is_some_and(|a| {
-                                        a.kind() == "call_expression"
-                                            && a.child_by_field_name("function")
+                                        kind(a) == "call_expression"
+                                            && a.field("function")
                                                 .and_then(|f| member(f, source))
                                                 .is_some_and(|(r, k)| {
                                                     k == "shift"
@@ -2066,66 +2324,57 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                                     })
                         })
             });
-            if !rotates || !inside.iter().any(|n| n.kind() == "while_statement") {
+            if !rotates || !inside.iter().any(|n| kind(*n) == "while_statement") {
                 continue;
             }
-            for condition in inside.iter().filter(|n| n.kind() == "binary_expression") {
-                if condition
-                    .child_by_field_name("operator")
-                    .and_then(|n| text(n, source))
-                    != Some("===")
-                    || condition
-                        .child_by_field_name("right")
-                        .and_then(|n| text(n, source))
-                        != Some(local)
+            for condition in inside.iter().filter(|n| kind(**n) == "binary_expression") {
+                if condition.field("operator").and_then(|n| text(n, source)) != Some("===")
+                    || condition.field("right").and_then(|n| text(n, source)) != Some(local)
                 {
                     continue;
                 }
-                let Some(check_name) = condition
-                    .child_by_field_name("left")
-                    .and_then(|n| text(n, source))
-                else {
+                let Some(check_name) = condition.field("left").and_then(|n| text(n, source)) else {
                     continue;
                 };
-                let Some(checksum) = inside.iter().find_map(|n| {
-                    declaration(*n).and_then(|(name, value)| {
-                        (text(name, source) == Some(check_name)).then_some(value)
-                    })
-                }) else {
+                let Some(&checksum) = declared.get(check_name) else {
                     continue;
                 };
                 if !rotation_shape(&ctx, function, *condition, checksum) {
                     continue;
                 }
                 let Some(region) =
-                    table_reference_region(&ctx, &all, (call.start_byte(), call.end_byte()))
+                    table_reference_region(&ctx, &nodes, (call.start_byte(), call.end_byte()))
                 else {
                     continue;
                 };
                 let rotations = ctx.tables.get(table_index).map_or(0, |t| t.strings.len());
                 for rotation in 0..rotations {
-                    if ctx.fuel.get() == 0 {
-                        return None;
-                    }
                     ctx.rotation = rotation;
-                    if ctx
-                        .eval(checksum, &HashMap::new(), 0)
-                        .is_some_and(|v| (v.numeric() - target).abs() < 0.000001)
-                    {
+                    // JavaScript stops at the first rotation whose checksum is
+                    // `=== target`. One this reducer cannot evaluate may be
+                    // that one, so the search ends there rather than proving
+                    // a later, wrong rotation.
+                    let Some(checksum) = ctx.eval(checksum, &[], 0) else {
+                        break;
+                    };
+                    #[expect(clippy::float_cmp, reason = "JavaScript === compares numbers exactly")]
+                    let proved = matches!(checksum.value, Value::Number(n) if n == target);
+                    if proved {
                         // The proof spent its own budget; rendering gets one.
                         ctx.fuel.set(MAX_FUEL);
-                        add_literal_objects(&mut ctx, &all);
+                        add_literal_objects(&mut ctx, &nodes.declarators);
                         let mut replacements = Vec::new();
                         let mut end = 0;
-                        for &n in &all {
+                        let mut added = 0usize;
+                        for &n in &nodes.expressions {
                             if n.start_byte() < end
-                                || !region.allows(n)
+                                || !region.allows(&ctx.scopes.parents, n)
                                 || covers(
                                     (function.start_byte(), function.end_byte()),
                                     n.start_byte(),
                                 )
                                 || !matches!(
-                                    n.kind(),
+                                    kind(n),
                                     "call_expression"
                                         | "binary_expression"
                                         | "member_expression"
@@ -2136,17 +2385,29 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                             }
                             if let Some(value) = render_reduced(&ctx, n, 0) {
                                 end = n.end_byte();
+                                // Repeated lookups of one long string would
+                                // otherwise multiply it without bound.
+                                added += value.len();
+                                if added > MAX_SOURCE {
+                                    return None;
+                                }
                                 replacements.push((n.byte_range(), value));
                             }
                         }
                         if replacements.len() < 3 {
                             return None;
                         }
-                        let mut out = source.to_owned();
-                        for (range, value) in replacements.into_iter().rev() {
-                            out.replace_range(range, &value);
+                        // Ranges ascend and never overlap: splice front to
+                        // back, as one replace per edit would be quadratic.
+                        let mut out = String::with_capacity(source.len() + added);
+                        let mut at = 0;
+                        for (range, value) in replacements {
+                            out.push_str(source.get(at..range.start)?);
+                            out.push_str(&value);
+                            at = range.end;
                         }
-                        return (out.len() <= MAX_SOURCE * 2).then_some(out);
+                        out.push_str(source.get(at..)?);
+                        return Some(out);
                     }
                 }
             }

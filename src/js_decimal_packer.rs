@@ -13,6 +13,14 @@ const MAX_NODES: usize = 2_000_000;
 const MAX_TABLE: usize = 16_384;
 const CANONICAL: &str = r#"function unpack(p,a,c,k,e,d){e=function(c){return c};if(!''.replace(/^/,String)){while(c--){d[c]=k[c]||c}k=[function(e){return d[e]}];e=function(){return'\\w+'};c=1};while(c--){if(k[c]){p=p.replace(new RegExp('\\b'+e(c)+'\\b','g'),k[c])}}return p}"#;
 static WORD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?-u:\b\w+\b)").ok());
+/// The normalized canonical and simple decoder bodies, built once.
+static DECODERS: LazyLock<Option<(String, String)>> = LazyLock::new(|| {
+    let body = |source: &str| {
+        let tree = parse(source)?;
+        decoder_body(*children(tree.root_node()).first()?, source)
+    };
+    Some((body(CANONICAL)?, body(SIMPLE)?))
+});
 
 /// An error-free JavaScript syntax tree for `source`.
 fn parse(source: &str) -> Option<Tree> {
@@ -57,10 +65,26 @@ fn integer(node: Node<'_>, source: &str) -> Option<usize> {
     }
     let raw = text(node, source)?;
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        usize::from_str_radix(hex, 16).ok()
+        // `from_str_radix` would also accept a sign JavaScript does not.
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| usize::from_str_radix(hex, 16).ok())
+            .flatten()
     } else {
-        raw.parse().ok()
+        canonical_index(raw)
     }
+}
+/// A decimal integer spelled as JavaScript prints it: no sign, and no
+/// leading zero, which would make `010` octal in a literal and keep a
+/// `\b007\b` word from matching the Packer's `\b7\b`.
+fn canonical_index(raw: &str) -> Option<usize> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
 }
 fn member<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
     let object = node.child_by_field_name("object")?;
@@ -74,11 +98,38 @@ fn member<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
     Some((object, property))
 }
 
+/// Whether `parent` writes or deletes its child element `target`:
+/// assignments, updates, `delete`, `for (t[0] of ...)` heads, and
+/// destructuring targets (`[t[0]] = ...`, `({a: t[0]} = ...)`).
+fn written(parent: Node<'_>, target: Node<'_>, source: &str) -> bool {
+    let is = |n: Option<Node<'_>>| n.is_some_and(|n| n.id() == target.id());
+    match parent.kind() {
+        "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
+            is(parent.child_by_field_name("left"))
+        }
+        "update_expression" => is(parent.child_by_field_name("argument")),
+        "unary_expression" => {
+            parent
+                .child_by_field_name("operator")
+                .and_then(|n| text(n, source))
+                == Some("delete")
+        }
+        "array_pattern" | "rest_pattern" => true,
+        "pair_pattern" => is(parent.child_by_field_name("value")),
+        "assignment_pattern" | "object_assignment_pattern" => {
+            is(parent.child_by_field_name("left"))
+        }
+        _ => false,
+    }
+}
 /// Constant string-array reads are reduced only when every use is a fixed,
 /// read-only subscript. Passing the array, writes and shadowing all reject it.
 #[must_use]
 pub fn constant_tables(source: &str) -> Option<String> {
-    let tree = parse(source)?;
+    reduce_tables(source, &parse(source)?)
+}
+/// [`constant_tables`] over `tree`, the error-free parse of `source`.
+fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
     let all = nodes(tree.root_node())?;
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut fuel = 8_000_000usize;
@@ -118,8 +169,13 @@ pub fn constant_tables(source: &str) -> Option<String> {
             let mut valid = true;
             for node in &all {
                 fuel = fuel.checked_sub(1)?;
-                if node.kind() != "identifier"
-                    || text(*node, source) != Some(name_text)
+                // Shorthand properties read or write the array by name too.
+                if !matches!(
+                    node.kind(),
+                    "identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ) || text(*node, source) != Some(name_text)
                     || node.id() == name.id()
                 {
                     continue;
@@ -136,17 +192,7 @@ pub fn constant_tables(source: &str) -> Option<String> {
                     valid = false;
                     break;
                 }
-                if parent.parent().is_some_and(|p| {
-                    matches!(
-                        p.kind(),
-                        "assignment_expression"
-                            | "augmented_assignment_expression"
-                            | "update_expression"
-                    ) && p
-                        .child_by_field_name("left")
-                        .or_else(|| p.child_by_field_name("argument"))
-                        .is_some_and(|target| target.id() == parent.id())
-                }) {
+                if parent.parent().is_some_and(|p| written(p, parent, source)) {
                     valid = false;
                     break;
                 }
@@ -205,6 +251,9 @@ fn normalize(
     names: &HashMap<String, String>,
     depth: usize,
 ) -> Option<String> {
+    // Far longer than either decoder's form: a large function stops early
+    // instead of being rendered whole for every candidate call.
+    const MAX_FORM: usize = 4096;
     if depth > 128 {
         return None;
     }
@@ -230,6 +279,9 @@ fn normalize(
         }
         out.push_str(&normalize(child, source, names, depth + 1)?);
         out.push('|');
+        if out.len() > MAX_FORM {
+            return None;
+        }
     }
     out.push(')');
     Some(out)
@@ -254,12 +306,9 @@ fn decoder_body(function: Node<'_>, source: &str) -> Option<String> {
     }
     normalize(function.child_by_field_name("body")?, source, &names, 0)
 }
-fn unpack_once(source: &str) -> Option<String> {
-    let tree = parse(source)?;
-    let canonical_tree = parse(CANONICAL)?;
-    let canonical = decoder_body(*children(canonical_tree.root_node()).first()?, CANONICAL)?;
-    let simple_tree = parse(SIMPLE)?;
-    let simple = decoder_body(*children(simple_tree.root_node()).first()?, SIMPLE)?;
+/// One Packer layer of `source`, parsed into `tree`.
+fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
+    let (canonical, simple) = DECODERS.as_ref()?;
     for call in nodes(tree.root_node())? {
         if call.kind() != "call_expression"
             || call
@@ -269,22 +318,29 @@ fn unpack_once(source: &str) -> Option<String> {
         {
             continue;
         }
-        let args = children(call.child_by_field_name("arguments")?);
+        // A malformed lookalike is skipped, not allowed to hide a later call.
+        let Some(args) = call.child_by_field_name("arguments").map(children) else {
+            continue;
+        };
         let &[packed] = args.as_slice() else {
             continue;
         };
         if packed.kind() != "call_expression" {
             continue;
         }
-        let function = packed.child_by_field_name("function")?;
-        let Some(body) = decoder_body(function, source) else {
+        let Some(body) = packed
+            .child_by_field_name("function")
+            .and_then(|function| decoder_body(function, source))
+        else {
             continue;
         };
-        let fast = body == canonical;
-        if !fast && body != simple {
+        let fast = body == *canonical;
+        if !fast && body != *simple {
             continue;
         }
-        let args = children(packed.child_by_field_name("arguments")?);
+        let Some(args) = packed.child_by_field_name("arguments").map(children) else {
+            continue;
+        };
         if (fast && args.len() != 6) || (!fast && !(4..=6).contains(&args.len())) {
             continue;
         }
@@ -294,12 +350,20 @@ fn unpack_once(source: &str) -> Option<String> {
         if integer(*radix, source) != Some(10) {
             continue;
         }
-        let count = integer(*count, source)?;
+        let Some(count) = integer(*count, source) else {
+            continue;
+        };
         if count > MAX_TABLE || table.kind() != "call_expression" {
             continue;
         }
-        let (table_node, method) = member(table.child_by_field_name("function")?, source)?;
-        let separator = children(table.child_by_field_name("arguments")?);
+        let (Some((table_node, method)), Some(separator)) = (
+            table
+                .child_by_field_name("function")
+                .and_then(|n| member(n, source)),
+            table.child_by_field_name("arguments").map(children),
+        ) else {
+            continue;
+        };
         if method != "split"
             || !matches!(separator.as_slice(), [only] if literal(*only, source).as_deref() == Some("|"))
         {
@@ -314,10 +378,20 @@ fn unpack_once(source: &str) -> Option<String> {
         {
             continue;
         }
-        let payload = literal(*payload, source)?;
-        let dictionary = literal(table_node, source)?;
+        let (Some(payload), Some(dictionary)) =
+            (literal(*payload, source), literal(table_node, source))
+        else {
+            continue;
+        };
         let words: Vec<_> = dictionary.split('|').collect();
-        if words.len() != count {
+        // The simple decoder replaces with a string, where `$&`, `$'`, `` $` ``
+        // and `$$` are patterns, not text; the canonical one uses a function.
+        if words.len() != count
+            || (!fast
+                && words
+                    .iter()
+                    .any(|w| ["$$", "$&", "$'", "$`"].iter().any(|p| w.contains(p))))
+        {
             continue;
         }
         let mut expanded = Vec::<String>::new();
@@ -343,10 +417,7 @@ fn replace_words(input: &str, words: &[String]) -> Option<String> {
     let mut result = String::new();
     let mut at = 0;
     for found in WORD.as_ref()?.find_iter(input) {
-        let replacement = found
-            .as_str()
-            .parse::<usize>()
-            .ok()
+        let replacement = canonical_index(found.as_str())
             .and_then(|n| words.get(n))
             .filter(|s| !s.is_empty())
             .map_or(found.as_str(), String::as_str);
@@ -370,20 +441,83 @@ fn replace_words(input: &str, words: &[String]) -> Option<String> {
     result.push_str(tail);
     Some(result)
 }
+/// Whether `source` spells `eval(function`, the shape of every Packer call,
+/// with only what the parser skips between the tokens: white space,
+/// comments and an optional-call `?.`. This is a superset of what
+/// [`unpack_once`] accepts, and table substitution (string literals for
+/// subscripts) cannot create the shape, so a source without it is skipped
+/// before any parse.
+fn packer_call_text(source: &str) -> bool {
+    // Comments full of `eval/*` would make the scan quadratic; past this
+    // budget, answer yes and let the parse decide.
+    let mut budget = source.len().saturating_mul(2);
+    memchr::memmem::find_iter(source.as_bytes(), b"eval").any(|at| {
+        let after = source.get(at + 4..).unwrap_or_default();
+        let rest = skip_trivia(after);
+        let rest = rest.strip_prefix("?.").map_or(rest, skip_trivia);
+        let Some(rest) = rest.strip_prefix('(') else {
+            budget = budget.saturating_sub(after.len() - rest.len());
+            return budget == 0;
+        };
+        let rest = skip_trivia(rest);
+        budget = budget.saturating_sub(after.len() - rest.len());
+        rest.starts_with("function") || budget == 0
+    })
+}
+/// `s` past the white space and comments tree-sitter-javascript skips.
+fn skip_trivia(mut s: &str) -> &str {
+    const LINE_END: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+    loop {
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{feff}' | '\u{2060}' | '\u{200b}')
+        });
+        if let Some(body) = s.strip_prefix("/*") {
+            let Some(end) = body.find("*/") else {
+                return "";
+            };
+            s = body.get(end + 2..).unwrap_or_default();
+        } else if let Some(body) = ["//", "<!--", "-->"]
+            .iter()
+            .find_map(|open| s.strip_prefix(open))
+        {
+            s = body
+                .find(LINE_END)
+                .map_or("", |end| body.get(end..).unwrap_or_default());
+        } else {
+            return s;
+        }
+    }
+}
 /// The source a decimal Packer `eval(function(p,a,c,k,e,d){…}(…))` wrapper
 /// unpacks to, repeating for nested layers (at most ten), with constant
 /// string-array reads substituted between layers.
 #[must_use]
 pub fn decode(source: &str) -> Option<String> {
-    if source.len() > MAX_SOURCE || !source.contains("eval") || !source.contains("RegExp") {
+    // Both decoders loop with `while`, a keyword no escape can spell.
+    if source.len() > MAX_SOURCE
+        || !source.contains("RegExp")
+        || !source.contains("while")
+        || !packer_call_text(source)
+    {
         return None;
     }
     let mut current = source.to_owned();
     let mut decoded = false;
     let mut budget = MAX_TOTAL;
     for _ in 0..10 {
-        let reduced = constant_tables(&current).unwrap_or_else(|| current.clone());
-        let Some(next) = unpack_once(&reduced) else {
+        // One parse serves both passes unless substitution changed the text.
+        let tree = parse(&current);
+        let (reduced, tree) = match tree.as_ref().and_then(|t| reduce_tables(&current, t)) {
+            Some(reduced) => {
+                let tree = parse(&reduced);
+                (reduced, tree)
+            }
+            None => (current.clone(), tree),
+        };
+        let next = tree
+            .filter(|_| packer_call_text(&reduced))
+            .and_then(|tree| unpack_once(&reduced, &tree));
+        let Some(next) = next else {
             if decoded {
                 current = reduced;
             }
@@ -458,6 +592,63 @@ mod tests {
         );
         assert!(constant_tables("var t=['a','b'];t[0]+='x';console.log(t[1]);").is_none());
         assert!(constant_tables("var t=['1','b'];t[0]++;console.log(t[1]);").is_none());
+    }
+    /// A benign minified bundle that names `eval`, `RegExp` and `while`
+    /// but makes no Packer call.
+    fn benign_bundle(size: usize) -> String {
+        let unit = "var t=['a','b'];function f(a,b){var r=new RegExp(t[0]+b,'g');while(a--){b=b.replace(r,t[1])}return typeof eval=='function'?b:r}\n";
+        unit.repeat(size / unit.len())
+    }
+    #[test]
+    fn benign_bundles_without_a_packer_call_stop_before_parsing() {
+        let bundle = benign_bundle(MAX_SOURCE - 1024);
+        let started = std::time::Instant::now();
+        assert!(decode(&bundle).is_none());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "took {elapsed:?}"
+        );
+    }
+    #[test]
+    fn packer_gate_skips_only_what_the_parser_skips() {
+        let spaced = packed().replacen("eval(", "eval /* a */\n( // b\n", 1);
+        assert_eq!(decode(&spaced).as_deref(), Some("console.log(42)"));
+        assert!(packer_call_text(
+            "eval\u{feff}?.(<!-- c\n-->d\u{2028}function"
+        ));
+        assert!(!packer_call_text("eval('function')"));
+        assert!(!packer_call_text("eval(fn); function"));
+        assert!(!packer_call_text("eval /* unterminated function"));
+        // Comments packed with `eval/*` stay linear: the budget answers yes.
+        assert!(packer_call_text(&"eval/*".repeat(100_000)));
+    }
+    #[test]
+    fn words_and_counts_follow_javascript_number_spelling() {
+        // `007` is not the word `7`, and `010` is octal: neither is a slot.
+        let cascade = format!(
+            "eval({}('7 007',10,8,'0|1|2|3|4|5|6|seven'.split('|'),0,{{}}))",
+            SIMPLE.replacen("function unpack", "function", 1)
+        );
+        assert_eq!(decode(&cascade).as_deref(), Some("seven 007"));
+        assert!(decode(&cascade.replace(",10,8,", ",10,010,")).is_none());
+        // A string replacement expands `$&`; the reduction would not.
+        let dollar = cascade.replace("seven", "$&");
+        assert!(decode(&dollar).is_none());
+        assert!(constant_tables("var t=['a','b'];x(t[01]);").is_none());
+    }
+    #[test]
+    fn refuses_tables_written_through_patterns_delete_or_shorthand() {
+        for s in [
+            "var t=['a','b'];[t[0]]=['x'];console.log(t[0]);",
+            "var t=['a','b'];({k:t[0]}={k:'x'});console.log(t[0]);",
+            "var t=['a','b'];for(t[0] of ['x']);console.log(t[0]);",
+            "var t=['a','b'];delete t[0];console.log(t[0]);",
+            "var t=['a','b'];({t}={t:['x']});console.log(t[0]);",
+            "var t=['a','b'];var o={t};o.t[0]='x';console.log(t[0]);",
+        ] {
+            assert!(constant_tables(s).is_none(), "{s}");
+        }
     }
     #[test]
     fn refuses_mutated_or_shadowed_constant_tables() {

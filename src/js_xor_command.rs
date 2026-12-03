@@ -47,14 +47,23 @@ fn previous(mut node: Node<'_>) -> Option<Node<'_>> {
         }
     }
 }
-fn binding(n: Node<'_>) -> bool {
-    let Some(p) = n.parent() else { return false };
+/// Whether identifier `n`, a child of `p`, declares a name. Extra answers only
+/// cost recoveries; a missed declaration could resolve a use to the wrong one.
+fn binding(n: Node<'_>, p: Node<'_>) -> bool {
     match p.kind() {
-        "variable_declarator" | "function_declaration" | "function_expression" => {
-            p.child_by_field_name("name") == Some(n)
-        }
+        "variable_declarator"
+        | "function_declaration"
+        | "function_expression"
+        | "generator_function_declaration"
+        | "generator_function"
+        | "class_declaration"
+        | "class" => p.child_by_field_name("name") == Some(n),
         "formal_parameters" | "rest_pattern" | "namespace_import" | "import_clause"
-        | "object_pattern" => true,
+        | "object_pattern" | "array_pattern" => true,
+        "arrow_function" => p.child_by_field_name("parameter") == Some(n),
+        "assignment_pattern" | "object_assignment_pattern" | "for_in_statement" => {
+            p.child_by_field_name("left") == Some(n)
+        }
         "pair_pattern" => p.child_by_field_name("value") == Some(n),
         "required_parameter" | "optional_parameter" => p.child_by_field_name("pattern") == Some(n),
         "catch_clause" => p.child_by_field_name("parameter") == Some(n),
@@ -69,11 +78,19 @@ fn binding(n: Node<'_>) -> bool {
 struct Context<'a, 'tree> {
     source: &'a str,
     nodes: Vec<Node<'tree>>,
+    /// Each node's parent, by node id: `Node::parent` searches down from the
+    /// root on every call, which made walking up quadratic in large bundles.
+    parents: HashMap<usize, Node<'tree>>,
     refs: HashMap<&'a str, Vec<Node<'tree>>>,
     definitions: HashMap<&'a str, Vec<Node<'tree>>>,
     mutations: HashSet<&'a str>,
+    /// Whether each namespace's uses are all `exec` calls, as checked once.
+    namespaces: HashMap<&'a str, bool>,
 }
 impl<'a, 'tree> Context<'a, 'tree> {
+    fn parent(&self, n: Node<'tree>) -> Option<Node<'tree>> {
+        self.parents.get(&n.id()).copied()
+    }
     fn text(&self, n: Node<'_>) -> Option<&'a str> {
         self.source.get(n.byte_range())
     }
@@ -99,26 +116,20 @@ impl<'a, 'tree> Context<'a, 'tree> {
         let [definition] = self.definitions(name) else {
             return None;
         };
-        let decl = definition.parent()?;
+        let decl = self.parent(*definition)?;
         if decl.kind() != "variable_declarator"
             || decl.child_by_field_name("name") != Some(*definition)
             || decl.end_byte() >= reference.start_byte()
         {
             return None;
         }
-        let statement = decl.parent()?;
+        let statement = self.parent(decl)?;
         if statement.kind() != "lexical_declaration" || statement.child(0)?.kind() != "const" {
             return None;
         }
-        let block = statement.parent()?;
-        // A sibling branch's assignment does not establish a value at this use.
-        let mut ancestor = reference;
-        loop {
-            if ancestor == block {
-                return Some(decl);
-            }
-            ancestor = ancestor.parent()?;
-        }
+        // A sibling branch's assignment does not establish a value at this
+        // use. Nodes nest, so lying within the block's bytes is descent.
+        inside(reference, self.parent(statement)?).then_some(decl)
     }
     fn scalar(&self, n: Node<'tree>, depth: usize) -> Option<Node<'tree>> {
         if depth > 32 {
@@ -187,14 +198,14 @@ impl<'a, 'tree> Context<'a, 'tree> {
         self.definitions("Buffer").is_empty()
             && !self.mutated("Buffer")
             && self.refs("Buffer").iter().all(|n| {
-                n.parent().is_some_and(|member| {
+                self.parent(*n).is_some_and(|member| {
                     member.kind() == "member_expression"
                         && member.child_by_field_name("object") == Some(*n)
                         && member
                             .child_by_field_name("property")
                             .and_then(|n| self.text(n))
                             .is_some_and(|p| matches!(p, "from" | "alloc"))
-                        && member.parent().is_some_and(|call| {
+                        && self.parent(member).is_some_and(|call| {
                             call.kind() == "call_expression"
                                 && call.child_by_field_name("function") == Some(member)
                         })
@@ -308,17 +319,23 @@ impl<'a, 'tree> Context<'a, 'tree> {
             return None;
         }
         let input_name = self.text(input)?;
-        if !self.length(*size, input_name) {
+        // These exact uses exhaust the buffers: no mutation, alias, escape,
+        // shadow or additional loop operation can be silently skipped.
+        if !self.length(*size, input_name)
+            || self.refs(input_name).len() != 4
+            || self.refs(output_name).len() != 3
+        {
             return None;
         }
         let input_decl = self.declaration(input)?;
-        let output_statement = output_decl.parent()?;
-        if previous(output_statement) != Some(input_decl.parent()?) {
+        let output_statement = self.parent(output_decl)?;
+        if previous(output_statement) != Some(self.parent(input_decl)?) {
             return None;
         }
+        let block = self.parent(output_statement)?;
         let mut statement = call;
-        while statement.parent()? != output_statement.parent()? {
-            statement = statement.parent()?;
+        while self.parent(statement)? != block {
+            statement = self.parent(statement)?;
         }
         let loop_ = previous(statement)?;
         if loop_.kind() != "for_statement" || previous(loop_) != Some(output_statement) {
@@ -332,6 +349,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
         let index = counter.child_by_field_name("name")?;
         let index_name = self.text(index)?;
         if index.kind() != "identifier"
+            || self.refs(index_name).len() != 5
             || self.integer(counter.child_by_field_name("value")?) != Some(0)
         {
             return None;
@@ -398,14 +416,6 @@ impl<'a, 'tree> Context<'a, 'tree> {
             return None;
         };
         let key = u8::try_from(key).ok()?;
-        // These exact uses exhaust the buffers/counter: no mutation, alias,
-        // escape, shadow or additional loop operation can be silently skipped.
-        if self.refs(input_name).len() != 4
-            || self.refs(output_name).len() != 3
-            || self.refs(index_name).len() != 5
-        {
-            return None;
-        }
         let (origin, mut bytes) = self.raw(input_decl.child_by_field_name("value")?)?;
         for byte in &mut bytes {
             *byte ^= key;
@@ -482,7 +492,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
         }
         n
     }
-    fn imported_exec(&self, n: Node<'tree>) -> bool {
+    fn imported_exec(&mut self, n: Node<'tree>) -> bool {
         let n = self.callee(n);
         if n.kind() == "identifier" {
             let Some(name) = self.text(n) else {
@@ -494,7 +504,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
             let [definition] = self.definitions(name) else {
                 return false;
             };
-            let Some(parent) = definition.parent() else {
+            let Some(parent) = self.parent(*definition) else {
                 return false;
             };
             if parent.kind() == "import_specifier" {
@@ -523,14 +533,14 @@ impl<'a, 'tree> Context<'a, 'tree> {
             if imported != Some("exec") {
                 return false;
             }
-            let Some(decl) = pattern.parent().and_then(|p| p.parent()) else {
+            let Some(decl) = self.parent(pattern).and_then(|p| self.parent(p)) else {
                 return false;
             };
             return decl.kind() == "variable_declarator"
-                && decl.parent().is_some_and(|p| {
+                && self.parent(decl).is_some_and(|p| {
                     p.kind() == "lexical_declaration"
                         && p.child(0).is_some_and(|n| n.kind() == "const")
-                        && p.parent().is_some_and(|scope| inside(n, scope))
+                        && self.parent(p).is_some_and(|scope| inside(n, scope))
                 })
                 && decl.start_byte() < n.start_byte()
                 && decl
@@ -554,16 +564,43 @@ impl<'a, 'tree> Context<'a, 'tree> {
         if self.mutated(name) {
             return false;
         }
-        let [definition] = self.definitions(name) else {
+        let &[definition] = self.definitions(name) else {
             return false;
         };
         // A namespace handed to another routine can have exec replaced. Only
         // its defining import and actual exec-callee reads are supported.
-        if self.refs(name).iter().copied().any(|r| {
-            if r == *definition {
+        // Checked once per name: `re.exec(s)` repeats in ordinary bundles.
+        let only_exec = match self.namespaces.get(name) {
+            Some(&only_exec) => only_exec,
+            None => {
+                let only_exec = !self.escapes(name, definition);
+                self.namespaces.insert(name, only_exec);
+                only_exec
+            }
+        };
+        if !only_exec {
+            return false;
+        }
+        let Some(parent) = self.parent(definition) else {
+            return false;
+        };
+        if parent.kind() == "namespace_import" {
+            return self
+                .import_source(parent)
+                .is_some_and(|name| matches!(name, "child_process" | "node:child_process"));
+        }
+        self.declaration(object)
+            .and_then(|d| d.child_by_field_name("value"))
+            .is_some_and(|v| self.require(v))
+    }
+    /// Whether namespace `name`, declared at `definition`, is used other
+    /// than as the callee of an `exec` call.
+    fn escapes(&self, name: &str, definition: Node<'tree>) -> bool {
+        self.refs(name).iter().copied().any(|r| {
+            if r == definition {
                 return false;
             }
-            let Some(member) = r.parent() else {
+            let Some(member) = self.parent(r) else {
                 return true;
             };
             if member.kind() != "member_expression"
@@ -577,7 +614,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
             }
             let mut head = member;
             for _ in 0..8 {
-                let Some(parent) = head.parent() else {
+                let Some(parent) = self.parent(head) else {
                     return true;
                 };
                 if parent.kind() == "call_expression" {
@@ -595,28 +632,15 @@ impl<'a, 'tree> Context<'a, 'tree> {
                 head = parent;
             }
             true
-        }) {
-            return false;
-        }
-        let Some(parent) = definition.parent() else {
-            return false;
-        };
-        if parent.kind() == "namespace_import" {
-            return self
-                .import_source(parent)
-                .is_some_and(|name| matches!(name, "child_process" | "node:child_process"));
-        }
-        self.declaration(object)
-            .and_then(|d| d.child_by_field_name("value"))
-            .is_some_and(|v| self.require(v))
+        })
     }
     fn import_source(&self, mut node: Node<'tree>) -> Option<&'a str> {
         while node.kind() != "import_statement" {
-            node = node.parent()?;
+            node = self.parent(node)?;
         }
         Some(self.string(node.child_by_field_name("source")?)?.1)
     }
-    fn exec(&self, n: Node<'tree>) -> Option<Command> {
+    fn exec(&mut self, n: Node<'tree>) -> Option<Command> {
         if !self.imported_exec(n.child_by_field_name("function")?) {
             return None;
         }
@@ -676,23 +700,27 @@ impl<'a, 'tree> Context<'a, 'tree> {
 }
 // Collect all identifiers and mutation targets in the same bounded traversal.
 fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a>> {
-    let mut pending = vec![(tree.root_node(), false)];
+    let mut pending = vec![(tree.root_node(), None, false)];
+    let mut cursor = tree.walk();
     let mut context = Context {
         source,
         nodes: vec![],
+        parents: HashMap::new(),
         refs: HashMap::new(),
         definitions: HashMap::new(),
         mutations: HashSet::new(),
+        namespaces: HashMap::new(),
     };
-    while let Some((n, mutating)) = pending.pop() {
+    while let Some((n, parent, mutating)) = pending.pop() {
         if context.nodes.len() == MAX_NODES {
             return None;
         }
+        let kind = n.kind();
         // Propagate assignment-target membership during this one tree walk.
         // Every identifier inside the target is conservative mutation evidence,
         // including computed properties and destructuring, as in the old
         // byte-range check. No identifier query needs to scan the tree again.
-        let target = match n.kind() {
+        let target = match kind {
             "assignment_expression" | "augmented_assignment_expression" => {
                 n.child_by_field_name("left")
             }
@@ -704,23 +732,30 @@ fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a
             {
                 n.child_by_field_name("argument")
             }
+            "for_in_statement" => n.child_by_field_name("left"),
             _ => None,
         };
-        pending.extend(children(n).into_iter().map(|child| {
-            (
-                child,
-                mutating || target.is_some_and(|target| inside(child, target)),
-            )
-        }));
-        if matches!(n.kind(), "with_statement")
-            || n.kind() == "call_expression"
+        if kind == "with_statement"
+            || kind == "call_expression"
                 && n.child_by_field_name("function")
                     .is_some_and(|f| context.named(f, "eval"))
         {
             return None;
         }
+        for child in n.named_children(&mut cursor) {
+            if child.kind() != "comment" {
+                pending.push((
+                    child,
+                    Some(n),
+                    mutating || target.is_some_and(|target| inside(child, target)),
+                ));
+            }
+        }
+        if let Some(parent) = parent {
+            context.parents.insert(n.id(), parent);
+        }
         if matches!(
-            n.kind(),
+            kind,
             "identifier"
                 | "shorthand_property_identifier"
                 | "shorthand_property_identifier_pattern"
@@ -730,7 +765,7 @@ fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a
             if mutating {
                 context.mutations.insert(name);
             }
-            if binding(n) {
+            if parent.is_some_and(|p| binding(n, p)) {
                 context.definitions.entry(name).or_default().push(n);
             }
         }
@@ -739,20 +774,32 @@ fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a
     Some(context)
 }
 
+/// Whether [`decode`] could find a command in `source`: the words every
+/// recipe spells literally (the module name is a string without escapes),
+/// so a caller can skip parsing a source it would reject.
+pub(crate) fn worth_parsing(source: &str) -> bool {
+    source.len() <= MAX_SOURCE
+        && source.contains('^')
+        && ["Buffer", "exec", "child_process", "toString", "from"]
+            .iter()
+            .all(|word| source.contains(word))
+        // The `map` recipe or the `alloc` loop, and the 'hex' encoding in
+        // any case.
+        && (source.contains("map") || source.contains("alloc"))
+        && source
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"hex"))
+}
 /// Commands a JavaScript or TypeScript `source` (at most 4 MiB, parsed
 /// into `tree`) decodes with `Buffer.from(hex)` and a constant XOR, then
 /// passes straight to `child_process.exec`. At most eight.
 #[must_use]
 pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
-    if source.len() > MAX_SOURCE
-        || !source.contains('^')
-        || !source.contains("Buffer")
-        || !source.contains("exec")
-        || tree.root_node().has_error()
-    {
+    if !worth_parsing(source) || tree.root_node().has_error() {
         return vec![];
     }
-    let Some(context) = collect_context(source, tree) else {
+    let Some(mut context) = collect_context(source, tree) else {
         return vec![];
     };
     if !context.buffer_global() {
@@ -760,8 +807,8 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
     }
     let mut out = Vec::new();
     let mut total = 0usize;
-    for call in context
-        .nodes
+    let nodes = std::mem::take(&mut context.nodes);
+    for call in nodes
         .iter()
         .copied()
         .filter(|n| n.kind() == "call_expression")

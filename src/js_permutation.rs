@@ -13,6 +13,8 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_NODES: usize = 1_000_000;
 const MAX_FUEL: usize = 8_000_000;
 const MAX_PARTS: usize = 65_536;
+/// Most layers one source yields; each is parsed again downstream.
+const MAX_LAYERS: usize = 64;
 
 const PERMUTATION: &str = r#"function perm(l){var y=0;var i=l.length;var x=[];for(var v=0;v<i;v++){x[v]=l.charAt(v);}for(var v=0;v<i;v++){var h=y*(v+179)+(y%18929);var w=y*(v+658)+(y%13606);var s=h%i;var f=w%i;var j=x[s];x[s]=x[f];x[f]=j;y=(h+w)%5578712;}return x.join("");}"#;
 const DICTIONARY: &str = r#"function unpack(){var n=10,w=42,l=70;var u="abcdefghijklmnopqrstuvwxyz";var o=[80,70,66,86,60,85,71,74,87,72,75,88,81,90,76,94,82,89,79,65];var m=[];for(var e=0;e<o.length;e++)m[o[e]]=e+1;var i=[];n+=23;w+=51;l+=26;for(var t=0;t<arguments.length;t++){var h=arguments[t].split(" ");for(var j=h.length-1;j>=0;j--){var d=null;var b=h[j];var q=null;var p=0;var y=b.length;var r;for(var g=0;g<y;g++){var z=b.charCodeAt(g);var c=m[z];if(c){d=(c-1)*w+b.charCodeAt(g+1)-n;r=g;g++;}else if(z==l){d=w*(o.length-n+b.charCodeAt(g+1))+b.charCodeAt(g+2)-n;r=g;g+=2;}else{continue;}if(q==null)q=[];if(r>p)q.push(b.substring(p,r));q.push(h[d+1]);p=g+1;}if(q!=null){if(p<y)q.push(b.substring(p));h[j]=q.join("");}}i.push(h[0]);}var v=i.join("");var a=[32,42,39,92,10,96].concat(o);var s=String.fromCharCode(46);for(var e=0;e<a.length;e++)v=v.split(s+u.charAt(e)).join(String.fromCharCode(a[e]));return v.split(s+"!").join(s);}"#;
@@ -63,13 +65,20 @@ fn children(n: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 fn nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
+    nodes_within(root, MAX_NODES, None)
+}
+/// The subtree under `root` in source order, short of the nodes below `skip`,
+/// or `None` past `limit` nodes.
+fn nodes_within(root: Node<'_>, limit: usize, skip: Option<usize>) -> Option<Vec<Node<'_>>> {
     let mut pending = vec![root];
     let mut result = Vec::new();
     while let Some(node) = pending.pop() {
-        if result.len() >= MAX_NODES {
+        if result.len() >= limit {
             return None;
         }
-        pending.extend(children(node).into_iter().rev());
+        if Some(node.id()) != skip {
+            pending.extend(children(node).into_iter().rev());
+        }
         result.push(node);
     }
     Some(result)
@@ -93,6 +102,9 @@ fn number(node: Node<'_>, source: &str) -> Option<u64> {
     let text = raw(node, source)?;
     let result = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()?
+    } else if text.len() > 1 && text.starts_with('0') {
+        // Sloppy-mode JavaScript reads `017` as octal 15, not 17.
+        return None;
     } else {
         text.parse().ok()?
     };
@@ -107,27 +119,28 @@ fn unwrap(mut node: Node<'_>) -> Option<Node<'_>> {
 
 /// Alpha-normalized syntax, with operators and literal values retained.
 /// This compares complete function bodies, not a collection of regex clues.
+/// `None` for a function of more than `max_nodes` nodes.
 fn signature_with_globals(
     function: Node<'_>,
     source: &str,
     seed: Option<usize>,
     globals: &HashMap<String, String>,
+    max_nodes: usize,
 ) -> Option<String> {
     let mut locals = HashMap::<String, usize>::new();
     if let Some(name) = function.child_by_field_name("name") {
         locals.insert(raw(name, source)?.to_owned(), 0);
     }
-    for node in nodes(function)? {
-        let declaration = if node.kind() == "variable_declarator" {
-            node.child_by_field_name("name")
-        } else {
-            None
+    // The masked `seed` node is not compared, so its subtree is not walked.
+    for node in nodes_within(function, max_nodes, seed)? {
+        // Parameters are read from their list: `Node::parent` walks down from
+        // the root, which costs the tree's depth on every call.
+        let bindings = match node.kind() {
+            "variable_declarator" => node.child_by_field_name("name").into_iter().collect(),
+            "formal_parameters" => children(node),
+            _ => Vec::new(),
         };
-        let parameter = node
-            .parent()
-            .is_some_and(|p| p.kind() == "formal_parameters");
-        let binding = declaration.or_else(|| parameter.then_some(node));
-        if let Some(binding) = binding {
+        for binding in bindings {
             if binding.kind() != "identifier" {
                 return None;
             }
@@ -206,8 +219,18 @@ fn signature_with_globals(
     visit(function, source, &locals, seed, &mut result, 0, globals)?;
     Some(result)
 }
-fn signature(function: Node<'_>, source: &str, seed: Option<usize>) -> Option<String> {
-    signature_with_globals(function, source, seed, &HashMap::new())
+/// Whether `function`'s signature is `expected`. Every node but a
+/// parenthesis opens one `(` in a signature, so a function of more than twice
+/// that many nodes cannot match, and is declined without walking it all.
+fn matches(
+    function: Node<'_>,
+    source: &str,
+    seed: Option<usize>,
+    globals: &HashMap<String, String>,
+    expected: &str,
+) -> bool {
+    let max_nodes = 2 * expected.bytes().filter(|&b| b == b'(').count();
+    signature_with_globals(function, source, seed, globals, max_nodes).as_deref() == Some(expected)
 }
 fn seed<'tree>(function: Node<'tree>, source: &str) -> Option<(Node<'tree>, u64)> {
     let body = function.child_by_field_name("body")?;
@@ -253,7 +276,7 @@ fn template_signature(source: &str, with_seed: bool) -> Option<String> {
     } else {
         None
     };
-    signature(function, source, seed_id)
+    signature_with_globals(function, source, seed_id, &HashMap::new(), MAX_NODES)
 }
 
 fn permute(input: &str, mut seed: u64, profile: Profile) -> Option<String> {
@@ -279,7 +302,9 @@ fn permute(input: &str, mut seed: u64, profile: Profile) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn dictionary(input: &str, profile: Profile) -> Option<String> {
+/// The template's dictionary expansion of `input`. Every byte it builds or
+/// copies spends `fuel`.
+fn dictionary(input: &str, profile: Profile, fuel: &mut usize) -> Option<String> {
     let (codes, prefix): ([u8; 20], [u8; 6]) = match profile {
         Profile::Legacy => (
             [
@@ -301,13 +326,12 @@ fn dictionary(input: &str, profile: Profile) -> Option<String> {
     if words.len() > MAX_PARTS {
         return None;
     }
-    let mut fuel = MAX_FUEL;
     for index in (0..words.len()).rev() {
         let word = words.get(index)?.as_bytes();
         let mut output = String::new();
         let mut at = 0;
         while at < word.len() {
-            fuel = fuel.checked_sub(1)?;
+            *fuel = fuel.checked_sub(1)?;
             let code = *word.get(at)?;
             let (reference, consumed) =
                 if let Some(position) = codes.iter().position(|c| *c == code) {
@@ -328,7 +352,7 @@ fn dictionary(input: &str, profile: Profile) -> Option<String> {
                     return None;
                 }
                 let piece = words.get(reference)?;
-                fuel = fuel.checked_sub(piece.len())?;
+                *fuel = fuel.checked_sub(piece.len())?;
                 output.push_str(piece);
             } else {
                 output.push(char::from(code));
@@ -341,6 +365,7 @@ fn dictionary(input: &str, profile: Profile) -> Option<String> {
         *words.get_mut(index)? = output;
     }
     let mut result = words.into_iter().next()?;
+    *fuel = fuel.checked_sub(result.len())?;
     let alphabet = b"abcdefghijklmnopqrstuvwxyz";
     for (index, code) in prefix.into_iter().chain(codes).enumerate() {
         let marker = format!(".{}", char::from(*alphabet.get(index)?));
@@ -482,9 +507,8 @@ fn evaluate(
                     if start != 0 || args.len() != 2 || !value.is_ascii() {
                         return None;
                     }
-                    return Some(Value::Text(
-                        value[..usize::try_from(end).ok()?.min(value.len())].to_owned(),
-                    ));
+                    let end = usize::try_from(end).ok()?.min(value.len());
+                    return Some(Value::Text(value.get(..end)?.to_owned()));
                 }
             }
             let function = evaluate(function, source, env, dictionary_signature, fuel, depth + 1)?;
@@ -507,14 +531,23 @@ fn evaluate(
                     Some(Value::Text(permute(input, seed, profile)?))
                 }
                 (Value::Dictionary(profile), [Value::Text(input)]) => {
-                    Some(Value::Text(dictionary(input, profile)?))
+                    Some(Value::Text(dictionary(input, profile, fuel)?))
                 }
                 (Value::Constructor(profile), [Value::Text(parameters), Value::Text(body)])
                     if parameters.is_empty() && body.len() <= MAX_OUTPUT =>
                 {
                     let wrapped = format!("function decoded(){{{body}}}");
-                    let is_dictionary = template_signature(&wrapped, false).as_deref()
-                        == Some(dictionary_signature);
+                    let is_dictionary = crate::script::javascript(&wrapped).is_some_and(|tree| {
+                        children(tree.root_node()).first().is_some_and(|function| {
+                            matches(
+                                *function,
+                                &wrapped,
+                                None,
+                                &HashMap::new(),
+                                dictionary_signature,
+                            )
+                        })
+                    });
                     Some(if is_dictionary {
                         Value::Dictionary(profile)
                     } else {
@@ -528,30 +561,17 @@ fn evaluate(
     }
 }
 
-fn recipe(
-    body: Node<'_>,
-    source: &str,
-    permutation_signature: &str,
-    dictionary_signature: &str,
-) -> Option<Vec<(usize, String)>> {
-    recipe_profile(
-        body,
-        source,
-        permutation_signature,
-        dictionary_signature,
-        Profile::Legacy,
-    )
-}
-
+/// The programs the recipe in block `body` builds. `fuel` is shared by every
+/// block of one source, so many small recipes cost no more than one large.
 fn recipe_profile(
     body: Node<'_>,
     source: &str,
     permutation_signature: &str,
     dictionary_signature: &str,
     profile: Profile,
+    fuel: &mut usize,
 ) -> Option<Vec<(usize, String)>> {
     let mut env = HashMap::new();
-    let mut fuel = MAX_FUEL;
     let statements = children(body);
     for statement in &statements {
         if statement.kind() != "function_declaration" {
@@ -560,9 +580,13 @@ fn recipe_profile(
         let Some((seed_node, value)) = seed(*statement, source) else {
             continue;
         };
-        if signature(*statement, source, Some(seed_node.id())).as_deref()
-            == Some(permutation_signature)
-        {
+        if matches(
+            *statement,
+            source,
+            Some(seed_node.id()),
+            &HashMap::new(),
+            permutation_signature,
+        ) {
             let name = raw(statement.child_by_field_name("name")?, source)?.to_owned();
             if env
                 .insert(name, Value::Permutation(value, profile))
@@ -594,7 +618,7 @@ fn recipe_profile(
                         source,
                         &env,
                         dictionary_signature,
-                        &mut fuel,
+                        fuel,
                         0,
                     )?;
                     if env.insert(name, value).is_some() {
@@ -624,8 +648,7 @@ fn recipe_profile(
                         return None;
                     }
                     for argument in children(expression.child_by_field_name("arguments")?) {
-                        if evaluate(argument, source, &env, dictionary_signature, &mut fuel, 0)
-                            .is_none()
+                        if evaluate(argument, source, &env, dictionary_signature, fuel, 0).is_none()
                         {
                             return (!output.is_empty()).then_some(output);
                         }
@@ -637,7 +660,7 @@ fn recipe_profile(
                     source,
                     &env,
                     dictionary_signature,
-                    &mut fuel,
+                    fuel,
                     0,
                 )?;
                 let Value::Program(program) = function else {
@@ -645,7 +668,7 @@ fn recipe_profile(
                 };
                 // Arguments must themselves be inert constants too.
                 for arg in children(expression.child_by_field_name("arguments")?) {
-                    evaluate(arg, source, &env, dictionary_signature, &mut fuel, 0)?;
+                    evaluate(arg, source, &env, dictionary_signature, fuel, 0)?;
                 }
                 output.push((expression.start_byte(), program));
                 if statement.kind() == "return_statement" {
@@ -672,20 +695,14 @@ fn literal_table(source: &str, root: Node<'_>, all: &[Node<'_>]) -> Option<Strin
         }
     }
     for node in all {
-        let binding = match node.kind() {
-            "assignment_expression" => node.child_by_field_name("left"),
-            "update_expression" => node.child_by_field_name("argument"),
-            "variable_declarator" => node.child_by_field_name("name"),
-            "identifier"
-                if node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "formal_parameters") =>
-            {
-                Some(*node)
-            }
-            _ => None,
+        let bindings = match node.kind() {
+            "assignment_expression" => node.child_by_field_name("left").into_iter().collect(),
+            "update_expression" => node.child_by_field_name("argument").into_iter().collect(),
+            "variable_declarator" => node.child_by_field_name("name").into_iter().collect(),
+            "formal_parameters" => children(*node),
+            _ => Vec::new(),
         };
-        if let Some(binding) = binding.filter(|b| b.kind() == "identifier") {
+        for binding in bindings.into_iter().filter(|b| b.kind() == "identifier") {
             blocked.insert(raw(binding, source)?.to_owned());
         }
     }
@@ -708,10 +725,7 @@ fn literal_table(source: &str, root: Node<'_>, all: &[Node<'_>]) -> Option<Strin
         }
         let expected = constant_signature(template, false)?;
         for (name, function) in &functions {
-            if !blocked.contains(name)
-                && signature_with_globals(*function, source, None, &globals).as_deref()
-                    == Some(expected.as_str())
-            {
+            if !blocked.contains(name) && matches(*function, source, None, &globals, &expected) {
                 globals.insert(name.clone(), label.to_owned());
             }
         }
@@ -720,10 +734,8 @@ fn literal_table(source: &str, root: Node<'_>, all: &[Node<'_>]) -> Option<Strin
     let transforms: std::collections::HashSet<_> = functions
         .iter()
         .filter_map(|(name, function)| {
-            (!blocked.contains(name)
-                && signature_with_globals(*function, source, None, &globals).as_deref()
-                    == Some(expected.as_str()))
-            .then_some(name.as_str())
+            (!blocked.contains(name) && matches(*function, source, None, &globals, &expected))
+                .then_some(name.as_str())
         })
         .collect();
     if transforms.is_empty() {
@@ -754,10 +766,19 @@ fn literal_table(source: &str, root: Node<'_>, all: &[Node<'_>]) -> Option<Strin
     if replacements.is_empty() {
         return None;
     }
-    let mut result = source.to_owned();
-    for (range, text) in replacements.into_iter().rev() {
-        result.replace_range(range, &text);
+    // Built front to back: replacing ranges in place would move the rest of
+    // the source once per call.
+    let mut result = String::new();
+    let mut end = 0;
+    for (range, text) in replacements {
+        result.push_str(source.get(end..range.start)?);
+        result.push_str(&text);
+        end = range.end;
+        if result.len() > MAX_OUTPUT {
+            return None;
+        }
     }
+    result.push_str(source.get(end..)?);
     if result.len() > MAX_OUTPUT {
         return None;
     }
@@ -808,6 +829,7 @@ pub fn decode(source: &str) -> Vec<(usize, String)> {
         constant_signature(PERMUTATION_ALT, true).zip(constant_signature(DICTIONARY_ALT, false));
     let mut output = Vec::new();
     let mut budget = MAX_OUTPUT;
+    let mut fuel = MAX_FUEL;
     if let Some(table) = literal_table(source, root, &all) {
         let table = inner::reduce(&table).unwrap_or(table);
         budget = budget.saturating_sub(table.len());
@@ -818,14 +840,24 @@ pub fn decode(source: &str) -> Vec<(usize, String)> {
         .filter(|n| n.kind() == "statement_block")
         .take(4096)
     {
-        let results =
-            recipe(node, source, &permutation_signature, &dictionary_signature).or_else(|| {
-                alternate
-                    .as_ref()
-                    .and_then(|(p, d)| recipe_profile(node, source, p, d, Profile::Alternate))
-            });
+        let results = recipe_profile(
+            node,
+            source,
+            &permutation_signature,
+            &dictionary_signature,
+            Profile::Legacy,
+            &mut fuel,
+        )
+        .or_else(|| {
+            alternate.as_ref().and_then(|(p, d)| {
+                recipe_profile(node, source, p, d, Profile::Alternate, &mut fuel)
+            })
+        });
         let Some(results) = results else { continue };
         for (offset, text) in results {
+            if output.len() == MAX_LAYERS {
+                return output;
+            }
             // Embedded layers intentionally disable further generic extraction.
             // Finish the recognized literal table here so the recovered layer
             // includes its real configuration on the first analysis pass.

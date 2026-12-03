@@ -1,7 +1,7 @@
 //! Bounded, literal-only evaluation of a fully recognized nested shuffle.
 use super::{
-    MAX_FUEL, MAX_OUTPUT, MAX_PARTS, children, constant_signature, literal, nodes, number, raw,
-    signature, unwrap,
+    HashMap, MAX_FUEL, MAX_OUTPUT, MAX_PARTS, children, constant_signature, literal, matches,
+    nodes, number, raw, unwrap,
 };
 
 const SHUFFLE: &str = r#"function Ox$(b,q){var r=b.length;var m=[];for(var z=0;z<r;z++){m[z]=b.charAt(z)};for(var z=0;z<r;z++){var e=q*(z+114)+(q%37316);var g=q*(z+661)+(q%53955);var x=e%r;var l=g%r;var t=m[x];m[x]=m[l];m[l]=t;q=(e+g)%4338439;};var a=String.fromCharCode(127);var p='';var h='%';var o='#1';var n='%';var u='#0';var f='#';return m.join(p).split(h).join(a).split(o).join(n).split(u).join(f).split(a);}"#;
@@ -53,7 +53,7 @@ pub(super) fn expand(source: &str) -> Option<String> {
         let mut shuffle_id = None;
         for node in &all {
             if node.kind() == "function_declaration"
-                && signature(*node, &wrapped, None).as_deref() == Some(expected.as_str())
+                && matches(*node, &wrapped, None, &HashMap::new(), &expected)
             {
                 let name = raw(node.child_by_field_name("name")?, &wrapped)?.to_owned();
                 if shuffle_name.replace(name).is_some() {
@@ -65,25 +65,23 @@ pub(super) fn expand(source: &str) -> Option<String> {
         let shuffle_name = shuffle_name?;
         // A mutation or local binding of a critical global invalidates proof.
         for node in &all {
-            let binding = match node.kind() {
+            let bindings = match node.kind() {
                 "assignment_expression" | "augmented_assignment_expression" => {
-                    node.child_by_field_name("left")
+                    node.child_by_field_name("left").into_iter().collect()
                 }
-                "update_expression" => node.child_by_field_name("argument"),
-                "variable_declarator" => node.child_by_field_name("name"),
-                "identifier"
-                    if node
-                        .parent()
-                        .is_some_and(|p| p.kind() == "formal_parameters") =>
-                {
-                    Some(*node)
-                }
+                "update_expression" => node.child_by_field_name("argument").into_iter().collect(),
+                "variable_declarator" => node.child_by_field_name("name").into_iter().collect(),
+                // Read from the list: `Node::parent` costs the tree's depth.
+                "formal_parameters" => children(*node)
+                    .into_iter()
+                    .filter(|n| n.kind() == "identifier")
+                    .collect(),
                 "function_declaration" if Some(node.id()) != shuffle_id => {
-                    node.child_by_field_name("name")
+                    node.child_by_field_name("name").into_iter().collect()
                 }
-                _ => None,
+                _ => Vec::new(),
             };
-            if let Some(binding) = binding.and_then(unwrap) {
+            for binding in bindings.into_iter().filter_map(unwrap) {
                 if binding.kind() == "identifier"
                     && [shuffle_name.as_str(), "eval", "String"].contains(&raw(binding, &wrapped)?)
                 {

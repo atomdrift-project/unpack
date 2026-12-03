@@ -164,6 +164,27 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Largest rendering produced. Alias and type expansions can lengthen the
+/// script, so each spends from what remains of this.
+const MAX_RENDERED: usize = 4 * 1024 * 1024;
+/// Most registered string-type aliases matched in constructor calls.
+const MAX_STRING_TYPES: usize = 64;
+
+/// `replacement`, when what it adds over `original` fits in `room`.
+fn charge(room: &mut usize, original: &str, replacement: String) -> Option<String> {
+    *room = room.checked_sub(replacement.len().saturating_sub(original.len()))?;
+    Some(replacement)
+}
+
+/// Whether the byte before `at` binds a parenthesized group as an argument
+/// or operand (`.Substring(5)`, `$(1)`, `-bxor(7)`), which must keep its
+/// parentheses to mean the same thing.
+fn attached(rendered: &str, at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|i| rendered.as_bytes().get(i))
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b"_$.)]".contains(&b))
+}
+
 /// The script with its character tables, literal arithmetic, aliases and
 /// type registrations resolved, when at least three character strings were
 /// rebuilt. An analysis rendering of a script of at most 2 MiB; the result
@@ -173,11 +194,11 @@ pub fn recover(data: &[u8]) -> Option<String> {
     if data.len() > 2 * 1024 * 1024 {
         return None;
     }
-    let source = std::str::from_utf8(data).ok()?;
-    let lower = source.to_ascii_lowercase();
-    if !lower.contains("[char]") && !lower.contains("[char[]]") {
+    let has = |needle: &[u8]| crate::powershell_payloads::contains_ignore_ascii_case(data, needle);
+    if !has(b"[char]") && !has(b"[char[]]") {
         return None;
     }
+    let source = std::str::from_utf8(data).ok()?;
     let arithmetic = static_regex!(r"\(([0-9\s+*/.\-]{1,8192})\)")?;
     let joined = static_regex!(r#"(?i)\[char\[\]\]\s*@\(([0-9,\s-]+)\)\s*-join\s*(?:''|"")"#)?;
     let pipeline = static_regex!(
@@ -189,17 +210,24 @@ pub fn recover(data: &[u8]) -> Option<String> {
     let mut types = HashMap::<String, String>::new();
     let mut rendered = source.to_string();
     let mut count = 0;
+    // The constructor pattern names the string types; rebuilt when they change.
+    let mut constructor: Option<(String, Regex)> = None;
     for _ in 0..64 {
         let previous = rendered.clone();
         rendered = arithmetic
             .replace_all(&rendered, |c: &regex::Captures<'_>| {
-                if c.get(0)
-                    .and_then(|m| m.start().checked_sub(1))
+                let start = c.get(0).map_or(0, |m| m.start());
+                if start
+                    .checked_sub(1)
                     .is_some_and(|i| rendered.as_bytes().get(i) == Some(&b'@'))
                 {
                     return c[0].to_string();
                 }
-                integer_literal(&c[1]).map_or_else(|| c[0].to_string(), |n| n.to_string())
+                match integer_literal(&c[1]) {
+                    Some(n) if attached(&rendered, start) => format!("({n})"),
+                    Some(n) => n.to_string(),
+                    None => c[0].to_string(),
+                }
             })
             .into_owned();
         rendered = joined
@@ -238,20 +266,32 @@ pub fn recover(data: &[u8]) -> Option<String> {
         for c in type_alias.captures_iter(&rendered) {
             types.insert(c[1].to_ascii_lowercase(), c[2].to_string());
         }
-        let string_types = std::iter::once("string")
-            .chain(std::iter::once("system.string"))
-            .chain(types.iter().filter_map(|(k, v)| {
-                matches!(v.to_ascii_lowercase().as_str(), "string" | "system.string")
-                    .then_some(k.as_str())
-            }))
+        let mut aliases_of_string: Vec<_> = types
+            .iter()
+            .filter(|(_, v)| matches!(v.to_ascii_lowercase().as_str(), "string" | "system.string"))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        aliases_of_string.sort_unstable();
+        let string_types = ["string", "system.string"]
+            .into_iter()
+            .chain(aliases_of_string.into_iter().take(MAX_STRING_TYPES))
             .map(regex::escape)
             .collect::<Vec<_>>()
             .join("|");
-        let constructor = Regex::new(&format!(
-            r"(?i)\[(?:{string_types})\]::(?:new|\(*'new'\)*)\(@\(([0-9,\s-]+)\)\)"
-        ))
-        .ok()?;
-        rendered = constructor
+        if constructor
+            .as_ref()
+            .is_none_or(|(key, _)| *key != string_types)
+        {
+            let pattern = Regex::new(&format!(
+                r"(?i)\[(?:{string_types})\]::(?:new|\(*'new'\)*)\(@\(([0-9,\s-]+)\)\)"
+            ))
+            .ok()?;
+            constructor = Some((string_types, pattern));
+        }
+        let Some((_, pattern)) = &constructor else {
+            return None;
+        };
+        rendered = pattern
             .replace_all(&rendered, |c: &regex::Captures<'_>| {
                 character_string(&c[1]).map_or_else(
                     || c[0].to_string(),
@@ -271,12 +311,18 @@ pub fn recover(data: &[u8]) -> Option<String> {
     }
     // Resolve literal type registrations; alias bindings remain in the output
     // as corroboration. This is an analysis rendering, never executed.
+    let mut room = MAX_RENDERED.saturating_sub(rendered.len());
+    let mut overflow = false;
     let type_reference = static_regex!(r"\[([A-Za-z][A-Za-z0-9_]*)\]")?;
     rendered = type_reference
         .replace_all(&rendered, |c: &regex::Captures<'_>| {
             types
                 .get(&c[1].to_ascii_lowercase())
-                .map_or_else(|| c[0].to_string(), |t| format!("[{t}]"))
+                .and_then(|t| charge(&mut room, &c[0], format!("[{t}]")))
+                .unwrap_or_else(|| {
+                    overflow |= types.contains_key(&c[1].to_ascii_lowercase());
+                    c[0].to_string()
+                })
         })
         .into_owned();
     let command_reference = static_regex!(r"(^|[^A-Za-z0-9_$])([A-Za-z][A-Za-z0-9_]*)\b")?;
@@ -284,9 +330,17 @@ pub fn recover(data: &[u8]) -> Option<String> {
         .replace_all(&rendered, |c: &regex::Captures<'_>| {
             aliases
                 .get(&c[2].to_ascii_lowercase())
-                .map_or_else(|| c[0].to_string(), |command| format!("{}{command}", &c[1]))
+                .and_then(|command| charge(&mut room, &c[0], format!("{}{command}", &c[1])))
+                .unwrap_or_else(|| {
+                    overflow |= aliases.contains_key(&c[2].to_ascii_lowercase());
+                    c[0].to_string()
+                })
         })
         .into_owned();
+    // A rendering cut short would show only some expansions.
+    if overflow {
+        return None;
+    }
     let literal_wrapper = static_regex!(r"\(('(?:[^']|'')*')\)")?;
     for _ in 0..8 {
         let normalized = literal_wrapper
@@ -330,5 +384,18 @@ mod tests {
         assert_eq!(integer_literal("(7*6)/2+0.5*2"), Some(22));
         assert_eq!(integer_literal("1/3"), None);
         assert_eq!(integer_literal("1/0"), None);
+    }
+
+    #[test]
+    fn keeps_argument_parentheses_and_bounds_alias_expansion() {
+        let tables = "$a = [char[]]@(72,105) -join ''\n$b = [CHAR[]]@(72,105) -join ''\n$c = [char[]]@(72,105) -join ''\n";
+        let script = format!("{tables}$s.Substring((2+3))\n$t = (2+3)\n");
+        let out = recover(script.as_bytes()).unwrap_or_default();
+        assert!(out.contains("$s.Substring(5)"), "{out}");
+        assert!(out.contains("$t = 5"), "{out}");
+        // One alias of 64 KiB used 100 000 times would render 6 GiB.
+        let alias = format!("&('set-alias') x ('{}')\n", "y".repeat(65_536));
+        let bomb = format!("{tables}{alias}{}", "x ".repeat(100_000));
+        assert_eq!(recover(bomb.as_bytes()), None);
     }
 }

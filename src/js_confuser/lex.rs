@@ -206,9 +206,11 @@ pub(super) fn lex(source: &str, max_tokens: usize) -> Option<Lexed<'_>> {
             }
             _ => {
                 let rest = bytes.get(i..)?;
+                // The first-byte test spares a `memcmp` per spelling that
+                // cannot match, which otherwise dominates lexing.
                 let len = PUNCTUATORS
                     .iter()
-                    .find(|p| rest.starts_with(p.as_bytes()))
+                    .find(|p| p.as_bytes().first() == Some(&c) && rest.starts_with(p.as_bytes()))
                     .map(|p| p.len())
                     .or_else(|| SINGLE.contains(&c).then_some(1))?;
                 i += len;
@@ -327,15 +329,4 @@ fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
         j += 1;
     }
     Some(j)
-}
-
-/// The value of every string literal in `source`, in order, or `None` when
-/// it does not tokenize.
-pub(super) fn string_literals(source: &str, max_tokens: usize) -> Option<Vec<String>> {
-    let lexed = lex(source, max_tokens)?;
-    Some(
-        (0..lexed.tokens.len())
-            .filter_map(|i| lexed.string(i))
-            .collect(),
-    )
 }

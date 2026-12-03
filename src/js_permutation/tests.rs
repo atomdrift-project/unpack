@@ -1,5 +1,27 @@
 use super::*;
 
+/// One block's recipe under the legacy profile, with a fresh budget.
+fn recipe(
+    body: Node<'_>,
+    source: &str,
+    permutation_signature: &str,
+    dictionary_signature: &str,
+) -> Option<Vec<(usize, String)>> {
+    let mut fuel = MAX_FUEL;
+    recipe_profile(
+        body,
+        source,
+        permutation_signature,
+        dictionary_signature,
+        Profile::Legacy,
+        &mut fuel,
+    )
+}
+fn dictionary(input: &str, profile: Profile) -> Option<String> {
+    let mut fuel = MAX_FUEL;
+    super::dictionary(input, profile, &mut fuel)
+}
+
 fn encode_permutation(text: &str, mut seed: u64) -> String {
     let mut swaps = Vec::new();
     let n = text.len() as u64;
@@ -192,4 +214,38 @@ fn dictionary_and_permutation_are_bounded() {
     assert!(permute("non-ASCII \u{20ac}", 17, Profile::Legacy).is_none());
     assert!(permute(&"a".repeat(MAX_PARTS + 1), 17, Profile::Legacy).is_none());
     assert!(decode(&"x".repeat(MAX_SOURCE + 1)).is_empty());
+}
+#[test]
+fn deep_and_nested_sources_cost_linear_work() {
+    // `Node::parent` per node, or a signature walk per nested function,
+    // made these quadratic: seconds for a few hundred kilobytes.
+    let depth = 20_000;
+    let deep = format!(
+        "var c=5578712;c.charAt(0);x={}{}0{};",
+        "[".repeat(depth),
+        "a,".repeat(depth),
+        "]".repeat(depth)
+    );
+    let nested = format!(
+        "var q=5578712;q.charAt(0);{}{}",
+        "function f(l){var y=1;".repeat(2000),
+        "}".repeat(2000)
+    );
+    for source in [deep, nested] {
+        let start = std::time::Instant::now();
+        assert!(decode(&source).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+#[test]
+fn legacy_octal_numbers_are_not_read_as_decimal() {
+    // Sloppy-mode JavaScript reads `021` as 17.
+    let source = encoded("console.log('harmless');", 17);
+    assert!(!decode(&source).is_empty());
+    assert!(decode(&source.replacen("y=17", "y=021", 1)).is_empty());
+}
+#[test]
+fn dictionary_spends_the_callers_fuel() {
+    let mut fuel = 1;
+    assert!(super::dictionary("plain words", Profile::Legacy, &mut fuel).is_none());
 }

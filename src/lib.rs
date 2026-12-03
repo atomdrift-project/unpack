@@ -482,10 +482,9 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
     // Each tree reconstructor declines a source lacking all of its markers
     // (see their `decode`s); parse only when one of them can proceed, since
     // the parse costs far more than these scans.
-    let has = |marker| source.contains(marker);
-    let wants_tree = has("parseInt") && has("push") && has("shift")
-        || has("Buffer") && has("exec") && source.contains('^')
-        || has("data:text/javascript;base64,") && has("join");
+    let wants_tree = js_string_table::worth_parsing(source)
+        || js_xor_command::worth_parsing(source)
+        || source.contains("data:text/javascript;base64,") && source.contains("join");
     let mut string_table = None;
     if wants_tree && let Some(tree) = script::javascript(source) {
         string_table = javascript_trees(source, &tree, outcome);
@@ -500,7 +499,7 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
             layer.text.into_bytes(),
         );
     }
-    if source.contains("b32decode")
+    if python_encoded_command::worth_parsing(source)
         && let Some(tree) = script::python(source)
     {
         for command in python_encoded_command::decode(source, &tree) {

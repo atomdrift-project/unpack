@@ -1,10 +1,13 @@
 //! Reduce a proved literal-table rotation and its read-only lookup aliases.
 //! This only emits source; it never invokes JavaScript, network or process APIs.
 use super::{
-    HashMap, MAX_FUEL, MAX_OUTPUT, Node, children, literal, nodes, number, raw,
+    HashMap, MAX_FUEL, MAX_NODES, MAX_OUTPUT, Node, children, literal, matches, nodes, number, raw,
     signature_with_globals, unwrap,
 };
 use std::collections::HashSet;
+
+/// Largest source reduced; inlining may grow it to twice this.
+const MAX_SOURCE: usize = 128 * 1024;
 
 /// An error-free JavaScript syntax tree for `source`.
 fn parse(source: &str) -> Option<tree_sitter::Tree> {
@@ -47,20 +50,45 @@ fn edits(source: &str, mut replacements: Vec<(std::ops::Range<usize>, String)>) 
     out.push_str(source.get(end..)?);
     (out.len() <= MAX_OUTPUT).then_some(out)
 }
-fn scope(mut n: Node<'_>) -> usize {
-    while let Some(p) = n.parent() {
-        n = p;
-        if matches!(
-            n.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "arrow_function"
-                | "generator_function"
-        ) {
-            return n.id();
+/// Each node's parent and innermost enclosing function, read once from a
+/// source-order node list. `Node::parent` walks down from the root on every
+/// call, so asking it per node costs the tree's depth each time.
+struct Index<'a> {
+    parent: HashMap<usize, Node<'a>>,
+    scope: HashMap<usize, usize>,
+}
+impl<'a> Index<'a> {
+    fn new(all: &[Node<'a>]) -> Self {
+        let mut index = Self {
+            parent: HashMap::new(),
+            scope: HashMap::new(),
+        };
+        for &n in all {
+            let scope = if matches!(
+                n.kind(),
+                "function_declaration"
+                    | "function_expression"
+                    | "arrow_function"
+                    | "generator_function"
+            ) {
+                n.id()
+            } else {
+                index.scope(n)
+            };
+            for child in children(n) {
+                index.parent.insert(child.id(), n);
+                index.scope.insert(child.id(), scope);
+            }
         }
+        index
     }
-    n.id()
+    fn parent(&self, n: Node<'_>) -> Option<Node<'a>> {
+        self.parent.get(&n.id()).copied()
+    }
+    /// The id of the innermost function enclosing `n`, or of the root.
+    fn scope(&self, n: Node<'_>) -> usize {
+        self.scope.get(&n.id()).copied().unwrap_or(n.id())
+    }
 }
 
 /// Only complete one-return helpers, immutable and without shadowed free names.
@@ -68,6 +96,7 @@ fn scope(mut n: Node<'_>) -> usize {
 fn inline_helpers(source: &str) -> Option<String> {
     let tree = parse(source)?;
     let all = nodes(tree.root_node())?;
+    let index = Index::new(&all);
     let mut functions = HashMap::new();
     let mut blocked = HashSet::new();
     let mut local_names = HashSet::new();
@@ -75,7 +104,7 @@ fn inline_helpers(source: &str) -> Option<String> {
         match n.kind() {
             "function_declaration" => {
                 let id = name(field(*n, "name")?, source)?;
-                if scope(*n) == tree.root_node().id() {
+                if index.scope(*n) == tree.root_node().id() {
                     if functions.insert(id.clone(), *n).is_some() {
                         blocked.insert(id);
                     }
@@ -96,8 +125,8 @@ fn inline_helpers(source: &str) -> Option<String> {
                     blocked.insert(id);
                 }
             }
-            "identifier" if n.parent().is_some_and(|p| p.kind() == "formal_parameters") => {
-                local_names.insert(name(*n, source)?);
+            "formal_parameters" => {
+                local_names.extend(children(*n).into_iter().filter_map(|p| name(p, source)));
             }
             _ => {}
         }
@@ -151,7 +180,8 @@ fn inline_helpers(source: &str) -> Option<String> {
             let value = unwrap(n)?;
             if value.kind() == "identifier"
                 || value.kind() == "string"
-                    && n.parent()
+                    && index
+                        .parent(n)
                         .is_some_and(|p| p.kind() == "subscript_expression")
             {
                 replacements.push((n.byte_range(), raw(value, source)?.to_owned()));
@@ -199,17 +229,6 @@ fn inline_helpers(source: &str) -> Option<String> {
     edits(source, replacements)
 }
 
-fn fingerprint(
-    source: &str,
-    function: Node<'_>,
-    globals: &HashMap<String, String>,
-    mask: Option<usize>,
-) -> Option<String> {
-    // Parentheses do not alter these parsed function bodies or operator trees.
-    // Use the parent's signature, which normalizes parentheses but retains all
-    // control flow, operators, names, and literal values outside the one mask.
-    signature_with_globals(function, source, mask, globals)
-}
 fn template(source: &str, mask_kind: Option<&str>) -> Option<String> {
     let tree = parse(source)?;
     let f = *children(tree.root_node()).first()?;
@@ -219,8 +238,12 @@ fn template(source: &str, mask_kind: Option<&str>) -> Option<String> {
             .find(|n| n.kind() == k)
             .map(|n| n.id())
     });
-    fingerprint(source, f, &HashMap::new(), mask)
+    signature_with_globals(f, source, mask, &HashMap::new(), MAX_NODES)
 }
+/// Whether `f` is the template `text`. Parentheses do not alter these parsed
+/// function bodies or operator trees; the parent's signature normalizes them
+/// but retains all control flow, operators, names, and literal values
+/// outside the one mask.
 fn same(
     source: &str,
     f: Node<'_>,
@@ -230,9 +253,7 @@ fn same(
     kind: Option<&'static str>,
 ) -> bool {
     let expected = super::once_per_template(text, kind.unwrap_or(""), || template(text, kind));
-    expected.is_some_and(|expected| {
-        fingerprint(source, f, globals, mask.map(|n| n.id())).as_deref() == Some(&expected)
-    })
+    expected.is_some_and(|expected| matches(f, source, mask.map(|n| n.id()), globals, &expected))
 }
 
 const PRODUCER: &str = "function producer(){var v={};v._=[];TABLE=MAKE_TABLE(v);return TABLE()}";
@@ -252,6 +273,7 @@ struct Proof<'a> {
     rotate: Node<'a>,
 }
 fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>> {
+    let index = Index::new(all);
     let mut functions = HashMap::new();
     for n in children(root)
         .into_iter()
@@ -329,7 +351,7 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
         let mut lookup = None;
         for n in all
             .iter()
-            .filter(|n| n.kind() == "assignment_expression" && scope(**n) == root.id())
+            .filter(|n| n.kind() == "assignment_expression" && index.scope(**n) == root.id())
         {
             if name(field(*n, "left")?, source).as_deref() == Some(decoder.as_str()) {
                 let function = name(field(*n, "right")?, source)?;
@@ -403,15 +425,15 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
                 continue;
             };
             if globals.get(&left).map(String::as_str) == Some("PRODUCER") {
-                if scope(*n) == after.id() {
+                if index.scope(*n) == after.id() {
                     allowed_writes.insert(n.id());
                     continue;
                 }
-                let parent = n.parent()?;
-                if let Some(branch) = parent
-                    .parent()
+                let parent = index.parent(*n)?;
+                if let Some(branch) = index
+                    .parent(parent)
                     .filter(|p| p.kind() == "statement_block")
-                    .and_then(|p| p.parent())
+                    .and_then(|p| index.parent(p))
                     .filter(|p| p.kind() == "if_statement")
                 {
                     let test = unwrap(field(branch, "condition")?)?;
@@ -450,7 +472,7 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
                     }
                 }
                 "identifier"
-                    if n.parent().is_some_and(|p| {
+                    if index.parent(*n).is_some_and(|p| {
                         p.kind() == "formal_parameters"
                             || p.kind() == "variable_declarator"
                                 && field(p, "name").is_some_and(|v| v.id() == n.id())
@@ -466,7 +488,7 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
         let activations: Vec<_> = all
             .iter()
             .filter_map(|n| {
-                if n.kind() != "call_expression" || scope(*n) != root.id() {
+                if n.kind() != "call_expression" || index.scope(*n) != root.id() {
                     return None;
                 }
                 let (f, args) = call(*n)?;
@@ -552,15 +574,15 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
             if raw(*n, source) != Some(table_alias.as_str()) {
                 continue;
             }
-            if scope(*n) == producer.id() || scope(*n) == lookup.id() {
+            if index.scope(*n) == producer.id() || index.scope(*n) == lookup.id() {
                 continue;
             }
-            let p = n.parent()?;
+            let p = index.parent(*n)?;
             if p.kind() == "assignment_expression" && allowed_writes.contains(&p.id()) {
                 continue;
             }
             if p.kind() == "arguments"
-                && p.parent().is_some_and(|p| {
+                && index.parent(p).is_some_and(|p| {
                     call(p).is_some_and(|(f, _)| {
                         name(f, source).as_deref() == Some(rotate_name.as_str())
                     })
@@ -568,7 +590,7 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
             {
                 continue;
             }
-            let owner = *functions.values().find(|f| f.id() == scope(*n))?;
+            let owner = *functions.values().find(|f| f.id() == index.scope(*n))?;
             let &[statement] = children(field(owner, "body")?).as_slice() else {
                 return None;
             };
@@ -697,12 +719,14 @@ fn eval(
 }
 
 pub(super) fn reduce(source: &str) -> Option<String> {
-    if source.len() > 128 * 1024 || !source.contains("parseInt") || !source.contains("shift") {
+    if source.len() > MAX_SOURCE || !source.contains("parseInt") || !source.contains("shift") {
         return None;
     }
+    // Inlining may grow the source; each pass reparses it, so cap the growth.
+    let inline = |source: &str| inline_helpers(source).filter(|next| next.len() <= 2 * MAX_SOURCE);
     let mut normalized = source.to_owned();
     for _ in 0..16 {
-        let Some(next) = inline_helpers(&normalized) else {
+        let Some(next) = inline(&normalized) else {
             break;
         };
         normalized = next;
@@ -713,7 +737,7 @@ pub(super) fn reduce(source: &str) -> Option<String> {
     // The alias reducer below never treats a lexical name as a global binding.
     let mut result = reduce_aliases(&normalized, tree.root_node(), &all, &proof)?;
     for _ in 0..4 {
-        let Some(next) = inline_helpers(&result) else {
+        let Some(next) = inline(&result) else {
             break;
         };
         result = next;
@@ -722,11 +746,12 @@ pub(super) fn reduce(source: &str) -> Option<String> {
 }
 
 type Key = (usize, Option<String>);
-struct Bindings {
+struct Bindings<'a> {
+    index: Index<'a>,
     parent: HashMap<usize, usize>,
     declared: HashMap<(usize, String), Vec<usize>>,
 }
-impl Bindings {
+impl Bindings<'_> {
     fn resolve(&self, id: &str, mut at: usize) -> Option<usize> {
         loop {
             if let Some(ids) = self.declared.get(&(at, id.to_owned())) {
@@ -741,7 +766,7 @@ impl Bindings {
     fn key(&self, n: Node<'_>, source: &str) -> Option<Key> {
         let n = unwrap(n)?;
         if let Some(id) = name(n, source) {
-            return Some((self.resolve(&id, scope(n))?, None));
+            return Some((self.resolve(&id, self.index.scope(n))?, None));
         }
         if !matches!(n.kind(), "member_expression" | "subscript_expression") {
             return None;
@@ -753,7 +778,7 @@ impl Bindings {
         } else {
             literal(field(n, "index")?, source)?
         };
-        Some((self.resolve(&id, scope(n))?, Some(property)))
+        Some((self.resolve(&id, self.index.scope(n))?, Some(property)))
     }
 }
 fn reduce_aliases(
@@ -763,6 +788,7 @@ fn reduce_aliases(
     proof: &Proof<'_>,
 ) -> Option<String> {
     let mut bindings = Bindings {
+        index: Index::new(all),
         parent: HashMap::new(),
         declared: HashMap::new(),
     };
@@ -775,21 +801,25 @@ fn reduce_aliases(
             n.kind(),
             "function_declaration" | "function_expression" | "arrow_function"
         ) {
-            bindings.parent.insert(n.id(), scope(*n));
+            bindings.parent.insert(n.id(), bindings.index.scope(*n));
         }
         let declaration = if n.kind() == "variable_declarator" {
             field(*n, "name")
         } else if n.kind() == "identifier"
-            && n.parent().is_some_and(|p| p.kind() == "formal_parameters")
+            && bindings
+                .index
+                .parent(*n)
+                .is_some_and(|p| p.kind() == "formal_parameters")
         {
             Some(*n)
         } else {
             None
         };
         if let Some(id) = declaration.and_then(|n| name(n, source).map(|id| (id, n.start_byte()))) {
+            let scope = bindings.index.scope(*n);
             bindings
                 .declared
-                .entry((scope(*n), id.0))
+                .entry((scope, id.0))
                 .or_default()
                 .push(id.1);
         }
@@ -835,7 +865,7 @@ fn reduce_aliases(
         if !owners.contains(&key.0) {
             continue;
         }
-        let p = n.parent()?;
+        let p = bindings.index.parent(*n)?;
         let declaration =
             p.kind() == "variable_declarator" && field(p, "name").is_some_and(|v| v.id() == n.id());
         let member = matches!(p.kind(), "member_expression" | "subscript_expression")

@@ -49,6 +49,24 @@ static BYTE_ARRAY: LazyLock<Option<Regex>> = LazyLock::new(|| {
         .ok()
 });
 
+/// Whether `haystack` contains `needle`, ASCII case ignored, without copying
+/// the haystack to lowercase it.
+pub(crate) fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        haystack,
+    )
+    .any(|at| {
+        haystack
+            .get(at + 1..at + needle.len())
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+    })
+}
+
 fn base64_bytes(value: &str) -> Option<Vec<u8>> {
     if value.len() > MAX_SOURCE {
         return None;
@@ -102,14 +120,21 @@ pub fn extract(content: &[u8]) -> Vec<Payload> {
     if content.len() > MAX_SOURCE {
         return out;
     }
+    let has = |needle: &str| contains_ignore_ascii_case(content, needle.as_bytes());
+    let byte_array = has("byte");
+    let aes = has("security.cryptography.aes")
+        && has("ciphermode]::cbc")
+        && has("paddingmode]::pkcs7")
+        && has("createdecryptor");
+    let xor = has("-bxor") && has("frombase64string") && memchr::memchr(b'%', content).is_some();
+    if !byte_array && !aes && !xor {
+        return out;
+    }
     let Ok(source) = std::str::from_utf8(content) else {
         return out;
     };
-    let lower = source.to_ascii_lowercase();
     // A typed decimal byte array can contain a complete native or managed PE.
-    if lower.contains("byte")
-        && let Some(re) = BYTE_ARRAY.as_ref()
-    {
+    if byte_array && let Some(re) = BYTE_ARRAY.as_ref() {
         for c in re.captures_iter(source).take(MAX_RESULTS) {
             let Some(m) = c.get(1) else {
                 continue;
@@ -124,11 +149,6 @@ pub fn extract(content: &[u8]) -> Vec<Payload> {
             }
         }
     }
-    let aes = lower.contains("security.cryptography.aes")
-        && lower.contains("ciphermode]::cbc")
-        && lower.contains("paddingmode]::pkcs7")
-        && lower.contains("createdecryptor");
-    let xor = lower.contains("-bxor") && lower.contains("frombase64string") && lower.contains('%');
     if !aes && !xor {
         return out;
     }

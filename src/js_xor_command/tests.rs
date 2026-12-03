@@ -245,3 +245,38 @@ fn nul_buffers_and_noncanonical_hex_are_not_executable_command_layers() {
         assert!(run(&map_source(81).replace(&original, &hex)).is_empty());
     }
 }
+
+#[test]
+fn rejects_exec_shadowed_by_any_binding_form() {
+    for source in [
+        map_source(81).replace("function f()", "const f = dispatch => "),
+        map_source(81).replace("function f()", "function f([dispatch])"),
+        map_source(81).replace("function f()", "function f(dispatch = run)"),
+        map_source(81).replace("function f()", "function f({dispatch = run})"),
+        map_source(81).replace("function f(){", "for (const dispatch of list) {"),
+        map_source(81).replace("function f()", "function* dispatch()"),
+        map_source(81).replace("function f()", "class dispatch {}; function f()"),
+        map_source(81) + "\nfor (KEY in object) {}",
+    ] {
+        assert!(run(&source).is_empty(), "{source}");
+    }
+}
+#[test]
+fn repeated_regexp_exec_calls_stay_linear() {
+    use std::fmt::Write;
+    // Each `re.exec` call is a candidate whose namespace check reads every
+    // use of `re`; checked per call, this was quadratic.
+    let mut source = map_source(57) + "\nconst re = /x/;\n";
+    for _ in 0..20_000 {
+        writeln!(source, "re.exec(s);").unwrap();
+    }
+    let start = std::time::Instant::now();
+    let commands = run(&source);
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].text, COMMAND);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}

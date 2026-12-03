@@ -3,6 +3,8 @@
 //! This recognizes a specific builtin lookup as well as the literal integer
 //! arithmetic used for its codepoints. Rebinding or dynamic access to the
 //! relevant builtins makes the result ambiguous, so those cases are rejected.
+use std::collections::HashSet;
+
 use tree_sitter::{Node, Tree};
 
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
@@ -23,6 +25,15 @@ const DYNAMIC: &[&str] = &[
     "delattr",
     "builtins",
     "__import__",
+    // Reach the global or builtin namespace without naming it.
+    "modules",
+    "import_module",
+    "__main__",
+    "__dict__",
+    "__globals__",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
 ];
 
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -117,9 +128,12 @@ pub fn decode(source: &str) -> Option<(String, Vec<(usize, String)>)> {
             return None;
         }
         let binding = match n.kind() {
-            "assignment" | "augmented_assignment" | "for_statement" => {
-                n.child_by_field_name("left")
-            }
+            "assignment"
+            | "augmented_assignment"
+            | "for_statement"
+            | "for_in_clause"
+            | "type_alias_statement" => n.child_by_field_name("left"),
+            "except_clause" => n.child_by_field_name("alias"),
             "named_expression" => n
                 .child_by_field_name("name")
                 .or_else(|| n.child_by_field_name("left")),
@@ -130,7 +144,9 @@ pub fn decode(source: &str) -> Option<(String, Vec<(usize, String)>)> {
             | "as_pattern"
             | "delete_statement"
             | "global_statement"
-            | "nonlocal_statement" => Some(*n),
+            | "nonlocal_statement"
+            | "case_pattern"
+            | "type_parameter" => Some(*n),
             "function_definition" | "class_definition" => n.child_by_field_name("name"),
             _ => None,
         };
@@ -140,9 +156,26 @@ pub fn decode(source: &str) -> Option<(String, Vec<(usize, String)>)> {
             return None;
         }
     }
+    // The first argument of every `….write(…)` call, collected up front:
+    // `Node::parent` walks down from the root, costing the tree's depth.
+    let write_arguments: HashSet<usize> = all
+        .iter()
+        .filter(|n| {
+            n.kind() == "call"
+                && n.child_by_field_name("function").is_some_and(|f| {
+                    f.kind() == "attribute"
+                        && f.child_by_field_name("attribute")
+                            .and_then(|a| text(a, source))
+                            == Some("write")
+                })
+        })
+        .filter_map(|call| call.child_by_field_name("arguments"))
+        .filter(|args| args.kind() == "argument_list")
+        .filter_map(|args| children(args).first().map(Node::id))
+        .collect();
     let mut edits = Vec::new();
     let mut written_scripts = Vec::new();
-    let mut recognized_builtins = std::collections::HashSet::new();
+    let mut recognized_builtins = HashSet::new();
     for node in all.iter().filter(|n| n.kind() == "call") {
         let Some(function) = node.child_by_field_name("function") else {
             continue;
@@ -228,20 +261,7 @@ pub fn decode(source: &str) -> Option<(String, Vec<(usize, String)>)> {
             // A complete decoded literal passed directly to a write call can
             // contain a second language; the caller identifies it. Writing
             // text does not establish that the resulting file was executed.
-            let is_write_argument = node.parent().is_some_and(|args| {
-                args.kind() == "argument_list"
-                    && children(args).first() == Some(node)
-                    && args.parent().is_some_and(|call| {
-                        call.kind() == "call"
-                            && call.child_by_field_name("function").is_some_and(|f| {
-                                f.kind() == "attribute"
-                                    && f.child_by_field_name("attribute")
-                                        .and_then(|a| text(a, source))
-                                        == Some("write")
-                            })
-                    })
-            });
-            if is_write_argument && decoded.len() >= 64 {
+            if write_arguments.contains(&node.id()) && decoded.len() >= 64 {
                 written_scripts.push((node.start_byte(), decoded.clone()));
             }
             edits.push((node.byte_range(), serde_json::to_string(&decoded).ok()?));
@@ -322,5 +342,31 @@ mod tests {
         ] {
             assert!(decode(&source).is_none(), "{source}");
         }
+    }
+    #[test]
+    fn rejects_rebinding_by_patterns_handlers_and_namespaces() {
+        for source in [
+            format!("match f:\n  case map:\n    pass\nx = {EXPR}\n"),
+            format!("x = [{EXPR} for map in [f]]\n"),
+            format!("try:\n  pass\nexcept E as map:\n  pass\nx = {EXPR}\n"),
+            format!("import sys\nsys.modules['builtins'].map = f\nx = {EXPR}\n"),
+            format!("import __main__\n__main__.__dict__['map'] = f\nx = {EXPR}\n"),
+        ] {
+            assert!(decode(&source).is_none(), "{source}");
+        }
+    }
+    #[test]
+    fn deep_recipes_cost_linear_work() {
+        // `Node::parent` per recipe walks down from the root: quadratic.
+        let depth = 20_000;
+        let source = format!(
+            "x = {}[{}]{}\n",
+            "(".repeat(depth),
+            vec![EXPR; 1000].join(","),
+            ")".repeat(depth)
+        );
+        let start = std::time::Instant::now();
+        assert!(decode(&source).is_some());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

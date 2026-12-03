@@ -72,12 +72,16 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         return None;
     }
     let source = std::str::from_utf8(source).ok()?;
-    let reduction = reduce::reduce(source);
-    // The tokenizer knows regular expressions and templates, so a quote in
-    // one cannot shift every literal after it; the plain scan is the
-    // fallback for a source that does not tokenize.
-    let mut literals =
-        lex::string_literals(source, reduce::MAX_TOKENS).unwrap_or_else(|| literals(source));
+    // One tokenization serves both readings. The tokenizer knows regular
+    // expressions and templates, so a quote in one cannot shift every
+    // literal after it; the plain scan is the fallback for a source that
+    // does not tokenize.
+    let lexed = lex::lex(source, reduce::MAX_TOKENS);
+    let mut literals = lexed.as_ref().map_or_else(
+        || literals(source),
+        |lx| (0..lx.tokens.len()).filter_map(|i| lx.string(i)).collect(),
+    );
+    let reduction = lexed.and_then(reduce::reduce);
     literals.truncate(MAX_LITERALS);
     let mut pieces: Vec<(String, bool)> = Vec::with_capacity(literals.len());
     let mut lz_budget = MAX_LZ_OUTPUT;
@@ -364,7 +368,7 @@ fn fingerprint(text: &str) -> u64 {
 /// The obfuscator.io table reduction of a recovered layer, parsed here
 /// because no caller has a tree for it.
 fn string_table_of(text: &str) -> Option<String> {
-    if !(text.contains("parseInt") && text.contains("push") && text.contains("shift")) {
+    if !crate::js_string_table::worth_parsing(text) {
         return None;
     }
     let tree = crate::script::javascript(text)?;

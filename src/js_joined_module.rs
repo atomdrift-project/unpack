@@ -2,6 +2,7 @@
 //! No JavaScript runs. Arrays with aliases, writes, shadow bindings or other
 //! references are rejected, including potential escapes before a deferred join.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 1_000_000;
@@ -31,28 +32,22 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<(u64, String)> {
     if s.len() > MAX_SOURCE || !s.contains(PREFIX) || !s.contains("join") {
         return vec![];
     }
-    let mut nodes = Vec::new();
-    let mut cursor = tree.root_node().walk();
-    loop {
-        nodes.push(cursor.node());
-        if nodes.len() > MAX_NODES {
-            return vec![];
-        }
-        if cursor.goto_first_child() || cursor.goto_next_sibling() {
-            continue;
-        }
-        loop {
-            if !cursor.goto_parent() {
-                break;
-            }
-            if cursor.goto_next_sibling() {
-                break;
-            }
-        }
-        if cursor.node() == tree.root_node() {
-            break;
-        }
+    let nodes = bounded_nodes(tree.root_node());
+    // Code a direct `eval` or a `with` block runs can write any array
+    // without naming it in the syntax tree.
+    if nodes.iter().any(|n| {
+        n.kind() == "with_statement"
+            || n.kind() == "call_expression"
+                && n.child_by_field_name("function")
+                    .is_some_and(|f| f.kind() == "identifier" && text(f, s) == Some("eval"))
+    }) {
+        return vec![];
     }
+    // Every identifier use by name and every named node's parent, gathered
+    // once at the first candidate: scanning the tree per import call, or
+    // `Node::parent`, which searches down from the root, was quadratic.
+    type Index<'s, 't> = (HashMap<&'s str, Vec<Node<'t>>>, HashMap<usize, Node<'t>>);
+    let mut index: Option<Index<'_, '_>> = None;
     let mut out = Vec::new();
     for n in nodes
         .iter()
@@ -127,32 +122,41 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<(u64, String)> {
         // Exactly two uses: a const declaration and this join. This deliberately
         // rejects aliases, mutations, shorthand escapes, shadow declarations,
         // deferred mutable arrays and other reads regardless of source order.
-        let refs: Vec<_> = nodes
-            .iter()
-            .copied()
-            .filter(|n| {
-                matches!(
+        let (uses, parents) = index.get_or_insert_with(|| {
+            let mut uses: HashMap<&str, Vec<Node<'_>>> = HashMap::new();
+            let mut parents = HashMap::new();
+            let mut cursor = tree.walk();
+            for &n in &nodes {
+                for child in n.named_children(&mut cursor) {
+                    parents.insert(child.id(), n);
+                }
+                if matches!(
                     n.kind(),
                     "identifier"
                         | "shorthand_property_identifier"
                         | "shorthand_property_identifier_pattern"
-                ) && text(*n, s) == Some(name)
-            })
-            .collect();
+                ) && let Some(name) = text(n, s)
+                {
+                    uses.entry(name).or_default().push(n);
+                }
+            }
+            (uses, parents)
+        });
+        let refs = uses.get(name).map_or(&[][..], Vec::as_slice);
         if refs.len() != 2 {
             continue;
         }
         let Some(binding) = refs.iter().copied().find(|r| r.id() != object.id()) else {
             continue;
         };
-        let Some(decl) = binding.parent() else {
+        let Some(&decl) = parents.get(&binding.id()) else {
             continue;
         };
         if decl.kind() != "variable_declarator" || decl.child_by_field_name("name") != Some(binding)
         {
             continue;
         }
-        let Some(statement) = decl.parent() else {
+        let Some(&statement) = parents.get(&decl.id()) else {
             continue;
         };
         if statement.kind() != "lexical_declaration"
@@ -167,7 +171,7 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<(u64, String)> {
         if object.start_byte() < decl.end_byte() {
             continue;
         }
-        let Some(scope) = statement.parent() else {
+        let Some(&scope) = parents.get(&statement.id()) else {
             continue;
         };
         if !(scope.start_byte() <= object.start_byte() && object.end_byte() <= scope.end_byte()) {
@@ -252,6 +256,30 @@ mod tests {
             let s = fixture().replace(" (async", &format!(" {extra} (async"));
             assert!(run(&s).is_empty(), "{extra}");
         }
+    }
+    #[test]
+    fn rejects_eval_and_with_which_write_unnamed() {
+        for extra in ["eval(code);", "with (scope) { run(); }"] {
+            let s = fixture().replace(" (async", &format!(" {extra} (async"));
+            assert!(run(&s).is_empty(), "{extra}");
+        }
+    }
+    #[test]
+    fn many_import_calls_stay_linear() {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for n in 0..20_000 {
+            write!(s, "const a{n}=['QQ=='];import('{PREFIX}'+a{n}.join(''));").unwrap_or_default();
+        }
+        s.push_str(&fixture());
+        let tree = crate::script::javascript(&s).unwrap_or_else(|| panic!("parsed"));
+        let start = std::time::Instant::now();
+        assert_eq!(decode(&s, &tree).len(), 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
     #[test]
     fn rejects_nonliteral_wrong_sink_and_mutable_binding() {
