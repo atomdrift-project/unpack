@@ -93,7 +93,7 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     if let Some(reduction) = &reduction {
         pieces.extend(reduction.strings.iter().map(|s| (s.clone(), true)));
     }
-    let programs = programs(&pieces);
+    let mut programs = Vec::new();
     let alphabets = alphabets(&pieces);
     let mut work = MAX_WORK;
     let mut seen = HashSet::new();
@@ -109,6 +109,10 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
             continue;
         }
         decoded += 1;
+        if programs.len() < MAX_PROGRAMS && text.len() >= MIN_PROGRAM && looks_like_program(&text)
+        {
+            programs.push(text.clone());
+        }
         if !readable_text(&text) {
             continue;
         }
@@ -198,19 +202,6 @@ fn has_lzw_runtime(source: &[u8]) -> bool {
     [&b"join('').split("[..], b"join(\"\").split("]
         .iter()
         .any(|marker| memmem::find(source, marker).is_some())
-}
-
-/// Decoded strings long enough and code-like enough to be a program of
-/// their own, as js-confuser leaves a nested stage for `new Function`.
-fn programs(pieces: &[(String, bool)]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    pieces
-        .iter()
-        .filter(|(text, decoded)| *decoded && text.len() >= MIN_PROGRAM && looks_like_program(text))
-        .filter(|(text, _)| seen.insert(text.as_str()))
-        .take(MAX_PROGRAMS)
-        .map(|(text, _)| text.clone())
-        .collect()
 }
 
 /// Statements and calls in a proportion text does not have.
@@ -483,23 +474,33 @@ fn ascii_mask(text: &str) -> Option<u128> {
 }
 
 /// The most readable decoding of `text` under any alphabet that covers it.
+/// A long literal is scored on its first [`PROBE`] characters under each
+/// alphabet and decoded in full only under the best, so a megabyte-sized
+/// concealed stage costs one decode, not one per alphabet.
 fn decode_any(text: &str, alphabets: &[Alphabet], work: &mut usize) -> Option<String> {
+    const PROBE: usize = 8192;
     if text.len() < 2 || text.len() == BASE91_LEN || alphabets.is_empty() {
         return None;
     }
     let mask = ascii_mask(text)?;
-    let mut best: Option<(u32, String)> = None;
+    let probe = text.get(..text.len().min(PROBE))?;
+    let mut best: Option<(u32, &Alphabet, String)> = None;
     for alphabet in alphabets.iter().filter(|a| a.mask & mask == mask) {
-        *work = work.checked_sub(text.len())?;
-        let Ok(decoded) = String::from_utf8(base91(text.as_bytes(), alphabet)) else {
+        *work = work.checked_sub(probe.len())?;
+        let Ok(decoded) = String::from_utf8(base91(probe.as_bytes(), alphabet)) else {
             continue;
         };
         let score = printable_permille(&decoded);
-        if score >= 980 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, decoded));
+        if score >= 980 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+            best = Some((score, alphabet, decoded));
         }
     }
-    best.map(|(_, decoded)| decoded)
+    let (_, alphabet, decoded) = best?;
+    if probe.len() == text.len() {
+        return Some(decoded);
+    }
+    *work = work.checked_sub(text.len())?;
+    String::from_utf8(base91(text.as_bytes(), alphabet)).ok()
 }
 
 /// basE91 decoding, as in js-confuser's runtime and the reference decoder.

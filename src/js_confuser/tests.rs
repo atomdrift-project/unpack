@@ -317,6 +317,220 @@ fn survives_truncated_and_garbage_input() {
     let _ = lz_decompress(&units, 16384, &mut budget);
 }
 
+/// A js-confuser 2 program in the shape the samples use: a duplicate-literals
+/// table behind a ternary index accessor, a basE91 decoder over a shuffled
+/// alphabet, a cached `...rest` accessor, String Splitting, and uses of all
+/// of them. Reducing it must put every concealed string back in place.
+fn program(alphabet: &str) -> String {
+    let encoded: Vec<String> = SECRETS
+        .iter()
+        .map(|s| serde_json::to_string(&encode91(s.as_bytes(), alphabet)).unwrap())
+        .collect();
+    let uses: String = (0..SECRETS.len())
+        .map(|i| format!("sink(__p_get(__p_idx({})));\n", i as i64 - 83))
+        .collect();
+    format!(
+        "var __p_dlr=[{dlr}];\n\
+         function __p_idx(p){{return __p_dlr[p<-72?p- -83:p-11]}}\n\
+         function __p_utf8(a){{return String.fromCharCode.apply(null,a)}}\n\
+         function __p_decode(str){{var table={alphabet},raw=''+(str||''),len=raw.length,ret=[],b=0,n=0,v=-1;\
+         for(var i=0;i<len;i++){{var p=table.indexOf(raw[i]);if(p===-1)continue;if(v<0){{v=p}}else{{v+=p*91;b|=v<<n;\
+         n+=(v&8191)>88?13:14;do{{ret.push(b&0xff);b>>=8;n-=8}}while(n>7);v=-1}}}}\
+         if(v>-1){{ret.push((b|v<<n)&0xff)}}return __p_utf8(ret)}}\n\
+         function __p_get(...args){{args[\"length\"]=1;if(typeof __p_cache[args[0]]===\"undefined\"){{return __p_cache[args[0]]=__p_decode(__p_array[args[0]])}}return __p_cache[args[0]]}}\n\
+         var __p_cache={{}},__p_array=[{array}];\n\
+         {uses}var split=\"child_\"+\"process\";\n{pad}",
+        dlr = (0..SECRETS.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+        alphabet = serde_json::to_string(alphabet).unwrap(),
+        array = encoded.join(","),
+        pad = "/* padding */ var x = 1;\n".repeat(40),
+    )
+}
+
+#[test]
+fn reduces_accessor_calls_in_place() {
+    let alphabet = shuffled_alphabet(4);
+    let found = recover(program(&alphabet).as_bytes()).expect("reduced");
+    for secret in SECRETS {
+        let call = format!("sink({})", serde_json::to_string(secret).unwrap());
+        assert!(found.source.contains(&call), "{call} missing:\n{}", found.source);
+    }
+    // String Splitting folded back.
+    assert!(found.source.contains(r#"split="child_process""#));
+    assert!(!found.source.contains("sink(__p_get"));
+}
+
+#[test]
+fn index_accessor_arithmetic_is_evaluated() {
+    // A shadowed copy of the accessor, local to a function, with its own
+    // offsets: each call resolves against the binding in scope.
+    let alphabet = shuffled_alphabet(6);
+    let source = program(&alphabet).replace(
+        "var split=",
+        "function inner(){function __p_idx(q){return __p_dlr[q>5?q-6:q]}sink(__p_get(__p_idx(6)))}\nvar split=",
+    );
+    let found = recover(source.as_bytes()).expect("reduced");
+    let first = serde_json::to_string(SECRETS[0]).unwrap();
+    assert!(found.source.contains(&format!("}}sink({first})}}")), "{}", found.source);
+}
+
+#[test]
+fn accessor_with_a_loop_fails_closed() {
+    // The interpreter runs no loops: an accessor that spins is left alone,
+    // quickly, and the literal list still carries the strings.
+    let alphabet = shuffled_alphabet(4);
+    let source = program(&alphabet).replace(
+        "function __p_idx(p){return",
+        "function __p_idx(p){for(;;){}return",
+    );
+    let start = std::time::Instant::now();
+    let found = recover(source.as_bytes()).expect("literal list");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let secret = serde_json::to_string(SECRETS[1]).unwrap();
+    assert!(!found.source.contains(&format!("sink({secret})")));
+    assert!(found.source.contains(&secret));
+}
+
+#[test]
+fn reduces_lzstring_tables_named_in_a_with_scope() {
+    // Control-flow flattening keeps the split table on a scope object: no
+    // declaration names it, only the assignment from the one blob.
+    let words: Vec<String> = (0..80).map(|i| format!("word{i}")).collect();
+    let mut joined = words.clone();
+    joined[3] = "child_process".into();
+    let blob = compress_utf16(&joined.join("|"));
+    let source = format!(
+        "var LZString={{decompressFromUTF16:function(s){{return s}}}};\n\
+         function f(){{with(scope){{S=LZString.decompressFromUTF16(B);T=S.split(\"|\")}}}}\n\
+         var B={};\nrequire(T[3]);\n{}",
+        serde_json::to_string(&blob).unwrap(),
+        "// pad\n".repeat(200)
+    );
+    let found = recover(source.as_bytes()).expect("reduced");
+    assert!(found.source.contains(r#"require("child_process")"#), "{}", found.source);
+}
+
+#[test]
+fn function_bodies_are_unwrapped() {
+    let body = format!("var a=1;{}", "a+=1;".repeat(80));
+    let quoted = serde_json::to_string(&body).unwrap();
+    let source = format!(
+        "x=Function({quoted})();y=new Function(\"p\",\"q\",{h}+{t});z=Function(\"return this\")();Function(v);myFunction({quoted});",
+        h = serde_json::to_string(&body[..100]).unwrap(),
+        t = serde_json::to_string(&body[100..]).unwrap(),
+    );
+    let bodies = function_bodies(&source);
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies.iter().all(|b| b.text == body));
+    assert_eq!(bodies[0].offset, 2);
+    // Unterminated, truncated and argument-free calls are skipped.
+    for bad in [
+        "Function(\"abc",
+        "Function(",
+        "Function()",
+        "Function('a',",
+        "Function('a'+)",
+    ] {
+        assert!(function_bodies(bad).is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn function_bodies_scan_is_linear_and_capped() {
+    // Many calls, each with a body: at most MAX_BODIES are kept.
+    let body = serde_json::to_string(&"q;".repeat(200)).unwrap();
+    let source = format!("Function({body});").repeat(1000);
+    assert_eq!(function_bodies(&source).len(), 16);
+    // A megabyte of near-misses costs one pass.
+    let misses = "Function(x)".repeat(100_000);
+    let start = std::time::Instant::now();
+    assert!(function_bodies(&misses).is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn layers_stack_wrappers_and_strings_with_bounded_depth() {
+    let alphabet = shuffled_alphabet(4);
+    let inner = program(&alphabet);
+    // Function(Function(Function(...(program)))) nested ten deep.
+    let mut wrapped = inner.clone();
+    for _ in 0..10 {
+        wrapped = format!("Function({})();", serde_json::to_string(&wrapped).unwrap());
+    }
+    let deep = layers(&wrapped, None);
+    assert!(!deep.is_empty() && deep.len() <= 16);
+    // Depth is bounded: the program ten wrappers down is not reached.
+    assert!(deep.iter().all(|l| l.chain.len() <= 4), "{deep:?}");
+    // One wrapper: body, then its strings.
+    let once = format!("Function({})();", serde_json::to_string(&inner).unwrap());
+    let found = layers(&once, None);
+    let chains: Vec<Vec<&str>> = found.iter().map(|l| l.chain.clone()).collect();
+    assert_eq!(
+        chains,
+        vec![
+            vec!["js-function-body"],
+            vec!["js-function-body", "js-confuser-strings"]
+        ]
+    );
+    let secret = serde_json::to_string(SECRETS[0]).unwrap();
+    assert!(found[1].text.contains(&format!("sink({secret})")));
+}
+
+#[test]
+fn layers_reduce_an_obfuscator_io_table_first() {
+    // obfuscator.io outer layer over a js-confuser program: the caller's
+    // table reduction is recovered from, not reported again.
+    let alphabet = shuffled_alphabet(4);
+    let inner = program(&alphabet);
+    let found = layers("var _0x1=['a'];", Some(&inner));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].chain,
+        vec!["js-constant-string-table", "js-confuser-strings"]
+    );
+}
+
+#[test]
+fn reduce_survives_adversarial_input() {
+    let alphabet = shuffled_alphabet(4);
+    let source = program(&alphabet);
+    let bytes = source.as_bytes();
+    for end in (0..bytes.len()).step_by(11) {
+        let _ = recover(&bytes[..end]);
+        if let Ok(text) = std::str::from_utf8(&bytes[..end]) {
+            let _ = layers(text, None);
+        }
+    }
+    // Deep nesting and unbalanced brackets do not tokenize.
+    let deep = format!("{}{}", "(".repeat(100_000), ")".repeat(100_000));
+    let _ = reduce::reduce(&deep);
+    assert!(reduce::reduce(&"[".repeat(10_000)).is_none());
+    // An accessor that recurses into itself hits the depth cap.
+    let recursive = source.replace(
+        "function __p_idx(p){return __p_dlr[",
+        "function __p_idx(p){return __p_idx(p)+__p_dlr[",
+    );
+    let _ = recover(recursive.as_bytes());
+    // Unterminated literals and comments.
+    for tail in ["\"abc", "'abc", "`abc${", "/* abc", "/abc"] {
+        let _ = recover(format!("{source}{tail}").as_bytes());
+    }
+}
+
+#[test]
+fn reduces_a_sample_excerpt() {
+    // The table, decoder, cache and accessor of a js-confuser 2 stealer
+    // (MSI-packed Electron app), followed by forty of its call sites:
+    // `__p_rN9C_MAIN_STR(__p_3lGh_dlrArray[0x…])`, cached basE91 under a
+    // shuffled alphabet behind a `...varMask` accessor.
+    let source = include_str!("../testdata/js-confuser/main-str-excerpt.js");
+    let found = recover(source.as_bytes()).expect("reduced");
+    for want in [r#"sink("create")"#, r#"sink("platfo")"#, r#"sink("modifi")"#] {
+        assert!(found.source.contains(want), "{want} missing");
+    }
+    assert!(!found.source.contains("sink(__p_rN9C_MAIN_STR"));
+}
+
 /// Throughput on real files: `UNPACK_BENCH=a.js:b.js cargo test --release
 /// --lib js_confuser::tests::timing -- --ignored --nocapture`.
 #[test]

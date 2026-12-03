@@ -333,6 +333,8 @@ type Binding<'a> = (u32, &'a str);
 struct Function {
     params: Vec<usize>,
     rest: bool,
+    /// A destructuring parameter: the interpreter does not bind those.
+    patterned: bool,
     /// Token range strictly inside the body braces.
     body: (usize, usize),
     scope: u32,
@@ -359,6 +361,9 @@ struct Program<'a> {
     /// Strings decoders produced while tables were built.
     table_strings: Vec<String>,
     caches: HashSet<Binding<'a>>,
+    /// Undeclared names (properties of a `with` scope) that hold the one
+    /// decompressed string table: `obj.T = blob.split("|")`.
+    named_tables: HashMap<&'a str, usize>,
     alphabets: Vec<[u8; 128]>,
 }
 
@@ -369,11 +374,16 @@ pub(super) fn reduce(source: &str) -> Option<Reduction> {
     let mut program = Program::new(lexed)?;
     program.find_natives();
     program.find_caches();
+    program.find_split_tables();
     program.find_tables();
     program.find_alphabets_in_tables();
     let has_alphabet = !program.alphabets.is_empty();
     let has_lzw = program.natives.values().any(|c| *c == Callee::Lzw);
-    if program.tables.is_empty() && !has_alphabet && !has_lzw {
+    if program.tables.is_empty()
+        && program.named_tables.is_empty()
+        && !has_alphabet
+        && !has_lzw
+    {
         return None;
     }
     let mut run = Run::new(&program);
@@ -416,6 +426,7 @@ impl<'a> Program<'a> {
             table_decoded: Vec::new(),
             table_strings: Vec::new(),
             caches: HashSet::new(),
+            named_tables: HashMap::new(),
             alphabets: Vec::new(),
         };
         program.build_scopes()?;
@@ -452,6 +463,32 @@ impl<'a> Program<'a> {
         (out, rest)
     }
 
+    /// Every name a parameter list or destructuring pattern `(open, close)`
+    /// binds, nested patterns included: an identifier that starts an element
+    /// (after `(`, `[`, `{`, `,`, `...` or a `key:`) and is not itself a key.
+    fn pattern_names(&self, open: usize, close: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = open + 1;
+        while i < close {
+            if self.lexed.kind(i) == Some(Kind::Ident) {
+                let starts = ["(", "[", "{", ",", "...", ":"]
+                    .iter()
+                    .any(|p| self.lexed.is(i - 1, p));
+                let ends = [",", "]", "}", ")", "="].iter().any(|p| self.lexed.is(i + 1, p));
+                // `= default` values are expressions: skip to the element end.
+                if starts && ends {
+                    out.push(i);
+                }
+                if self.lexed.is(i + 1, "=") {
+                    i = self.expression_end(i + 2, close);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
     /// Function scopes: a `{` after a parameter list or `=>`, and the
     /// extent of an expression-bodied arrow function.
     fn build_scopes(&mut self) -> Option<()> {
@@ -470,7 +507,7 @@ impl<'a> Program<'a> {
                             .any(|w| self.lexed.is_word(b, w))
                     });
                     if !control {
-                        spans.push((i, close, self.params(open, i - 1).0));
+                        spans.push((i, close, self.pattern_names(open, i - 1)));
                     }
                 } else if self.lexed.is(i - 1, "=>") {
                     spans.push((i, close, self.arrow_params(i - 1)));
@@ -525,7 +562,7 @@ impl<'a> Program<'a> {
         if self.lexed.is(before, ")")
             && let Some(open) = self.lexed.partner(before)
         {
-            return self.params(open, before).0;
+            return self.pattern_names(open, before);
         }
         if self.lexed.kind(before) == Some(Kind::Ident) {
             return vec![before];
@@ -579,11 +616,16 @@ impl<'a> Program<'a> {
                         && let Some(end) = self.lexed.partner(close + 1)
                     {
                         let (params, rest) = self.params(open, close);
+                        let patterned = (open + 1..close).any(|t| {
+                            (self.lexed.is(t, "[") || self.lexed.is(t, "{"))
+                                && !self.lexed.is(t - 1, "=")
+                        });
                         let def = self.defs.len();
                         let body_scope = self.scope_at.get(close + 1).copied().unwrap_or(0);
                         self.defs.push(Function {
                             params,
                             rest,
+                            patterned,
                             body: (close + 2, end),
                             scope: body_scope,
                         });
@@ -599,10 +641,22 @@ impl<'a> Program<'a> {
                 "var" | "let" | "const" => {
                     let scope = self.scope_at.get(i).copied().unwrap_or(0);
                     let mut j = i + 1;
-                    while self.lexed.kind(j) == Some(Kind::Ident) {
-                        self.declared.insert((scope, self.word(j)));
-                        self.declaration_tokens.insert(j);
-                        j += 1;
+                    loop {
+                        if (self.lexed.is(j, "[") || self.lexed.is(j, "{"))
+                            && let Some(close) = self.lexed.partner(j)
+                        {
+                            for name in self.pattern_names(j, close) {
+                                self.declared.insert((scope, self.word(name)));
+                                self.declaration_tokens.insert(name);
+                            }
+                            j = close + 1;
+                        } else if self.lexed.kind(j) == Some(Kind::Ident) {
+                            self.declared.insert((scope, self.word(j)));
+                            self.declaration_tokens.insert(j);
+                            j += 1;
+                        } else {
+                            break;
+                        }
                         if self.lexed.is(j, "=") {
                             j = self.expression_end(j + 1, n);
                         }
@@ -617,7 +671,7 @@ impl<'a> Program<'a> {
                         && self.lexed.is(close + 1, "{")
                     {
                         let scope = self.scope_at.get(close + 1).copied().unwrap_or(0);
-                        for p in self.params(i + 1, close).0 {
+                        for p in self.pattern_names(i + 1, close) {
                             self.declared.insert((scope, self.word(p)));
                         }
                     }
@@ -749,8 +803,13 @@ impl<'a> Program<'a> {
         assignments == 1
     }
 
+    /// An assignment to the identifier at `i`, other than a reset to
+    /// `undefined` (js-confuser clears a variable before its real value).
     fn assignment_at(&self, i: usize) -> bool {
-        self.lexed.is(i + 1, "=") && !(i > 0 && self.lexed.is(i - 1, "."))
+        self.lexed.is(i + 1, "=")
+            && !(i > 0 && self.lexed.is(i - 1, "."))
+            && !(self.lexed.is_word(i + 2, "void") && self.lexed.kind(i + 3) == Some(Kind::Number))
+            && !self.lexed.is_word(i + 2, "undefined")
     }
 
     fn single_assignment(&self, binding: Binding<'a>) -> bool {
@@ -915,6 +974,63 @@ impl<'a> Program<'a> {
                 self.table_decoded.push(decoded);
                 self.tables.insert(binding, index);
             }
+        }
+    }
+
+    /// js-confuser's String Compression under control-flow flattening: the
+    /// table is a property of a `with` scope object, split from the one
+    /// LZString blob in the file, so no declaration names it. With exactly
+    /// one blob, every `NAME = x.split("|")` names that table.
+    fn find_split_tables(&mut self) {
+        if !self.lexed.source.contains("decompressFromUTF16") {
+            return;
+        }
+        let n = self.lexed.tokens.len();
+        let mut budget = MAX_DECODED;
+        let mut blobs = Vec::new();
+        for i in 0..n {
+            if self.lexed.kind(i) == Some(Kind::Str)
+                && self.lexed.tokens.get(i).is_some_and(|t| t.end - t.start > 64)
+                && let Some(text) = self.lexed.string(i)
+                && super::looks_utf16_compressed(&text)
+                && let Some(decoded) = super::decompress_utf16(&text, &mut budget)
+            {
+                blobs.push(decoded);
+                if blobs.len() > 1 {
+                    return;
+                }
+            }
+        }
+        let Some(blob) = blobs.pop() else {
+            return;
+        };
+        let mut names = Vec::new();
+        for i in 0..n.saturating_sub(6) {
+            if self.lexed.kind(i) == Some(Kind::Ident)
+                && self.lexed.is(i + 1, "=")
+                && self.lexed.kind(i + 2) == Some(Kind::Ident)
+                && self.lexed.is(i + 3, ".")
+                && self.lexed.is_word(i + 4, "split")
+                && self.lexed.is(i + 5, "(")
+                && self.lexed.string(i + 6).as_deref() == Some("|")
+                && self.lexed.is(i + 7, ")")
+                && !self.declared.contains(&self.resolve(self.word(i), i))
+            {
+                names.push(self.word(i));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let index = self.table_values.len();
+        self.table_values
+            .push(Rc::new(blob.split('|').map(Value::str).collect()));
+        self.table_decoded.push(true);
+        for piece in blob.split('|') {
+            self.table_strings.push(piece.to_string());
+        }
+        for name in names {
+            self.named_tables.insert(name, index);
         }
     }
 
@@ -1278,7 +1394,10 @@ impl<'p, 'a> Run<'p, 'a> {
             return None;
         }
         let binding = self.p.resolve(lx.text(i), i);
-        let table = self.p.tables.contains_key(&binding) && lx.is(open, "[");
+        let table = lx.is(open, "[")
+            && (self.p.tables.contains_key(&binding)
+                || (self.p.named_tables.contains_key(lx.text(i))
+                    && !self.p.declared.contains(&binding)));
         let call = lx.is(open, "(")
             && (self.p.natives.contains_key(&binding)
                 || self
@@ -1311,7 +1430,9 @@ impl<'p, 'a> Run<'p, 'a> {
         };
         let failures = self.failures.get(def).copied().unwrap_or(0);
         let successes = self.successes.get(def).copied().unwrap_or(0);
-        f.body.1 - f.body.0 <= self.body_limit && !(failures >= MAX_FAILURES && successes == 0)
+        !f.patterned
+            && f.body.1 - f.body.0 <= self.body_limit
+            && !(failures >= MAX_FAILURES && successes == 0)
     }
 
     /// Evaluate the site at `i` (`T[...]` or `F(...)`) at top level.
@@ -1755,6 +1876,11 @@ impl<'p, 'a> Run<'p, 'a> {
         if self.p.caches.contains(&binding) {
             let empty = Rc::new(RefCell::new(Object::default()));
             return Some((Value::Obj(empty), i + 1, Place::None, None));
+        }
+        if let Some(&t) = self.p.named_tables.get(name)
+            && !self.p.declared.contains(&binding)
+        {
+            return Some((Value::Opaque, i + 1, Place::None, Some(t)));
         }
         None
     }
@@ -2267,6 +2393,7 @@ pub(super) fn describe(source: &str) -> String {
     };
     p.find_natives();
     p.find_caches();
+    p.find_split_tables();
     p.find_tables();
     p.find_alphabets_in_tables();
     let mut out = format!(
