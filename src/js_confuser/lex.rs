@@ -106,6 +106,19 @@ const BEFORE_REGEX: [&str; 14] = [
     "await",
 ];
 
+/// Whether a token can end an operand, so that a `[`, `+` or `(` after it
+/// continues an expression rather than starting one. A `}` may close a block
+/// or an object literal; it counts as not ending one, the reading that keeps
+/// callers sound.
+pub(super) fn ends_operand(kind: Kind, text: &str) -> bool {
+    match kind {
+        Kind::Ident => !BEFORE_REGEX.contains(&text),
+        Kind::Punct => matches!(text, ")" | "]" | "++" | "--"),
+        Kind::Template => text.ends_with('`'),
+        Kind::Number | Kind::Str | Kind::Regex => true,
+    }
+}
+
 fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }

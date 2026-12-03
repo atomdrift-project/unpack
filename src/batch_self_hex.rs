@@ -59,10 +59,16 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     if source.len() > MAX_INPUT {
         return None;
     }
-    let header_end = source.len().min(64 * 1024);
-    let header = std::str::from_utf8(source.get(..header_end)?)
-        .ok()?
-        .to_ascii_lowercase();
+    let head = source.get(..source.len().min(64 * 1024))?;
+    // The cut can split a multi-byte character; only invalid text rejects.
+    let header = match std::str::from_utf8(head) {
+        Ok(text) => text,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(head.get(..e.valid_up_to())?).ok()?
+        }
+        Err(_) => return None,
+    }
+    .to_ascii_lowercase();
     let mut skip = None;
     let mut decoder = false;
     for line in header.lines().take(256) {
@@ -193,6 +199,24 @@ mod tests {
         assert!(recover(&s).is_none());
         let b = pe();
         assert!(recover(&envelope(&b[..600])).is_none());
+    }
+    #[test]
+    fn header_cut_inside_a_character() {
+        let b = pe();
+        let envelope = envelope(&b);
+        let at = envelope
+            .windows(9)
+            .position(|w| w == b"exit /b\r\n")
+            .unwrap()
+            + 9;
+        let (head, hex) = envelope.split_at(at);
+        // A footer line whose two-byte character straddles the 64 KiB cut.
+        let mut s = head.to_vec();
+        s.extend_from_slice(b"rem ");
+        s.resize(64 * 1024 - 1, b'x');
+        s.extend_from_slice("\u{e9}\r\n".as_bytes());
+        s.extend_from_slice(hex);
+        assert_eq!(recover(&s).unwrap().data, b);
     }
     #[test]
     fn rejects_non_pe() {

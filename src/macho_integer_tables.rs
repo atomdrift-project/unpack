@@ -18,6 +18,9 @@ pub struct Text {
 
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_TABLES: usize = 32;
+/// Most table words read per image. Hostile code can repeat a loop site at
+/// every few bytes, each naming a megabyte table that fails only at its end.
+const MAX_WORDS: usize = 8 * MAX_TEXT;
 
 fn bytes(b: &[u8], p: usize, n: usize) -> Option<&[u8]> {
     b.get(p..p.checked_add(n)?)
@@ -38,6 +41,7 @@ fn table(
     sub: u64,
     xor: u64,
     count: usize,
+    budget: &mut usize,
 ) -> Option<Text> {
     if !(16..=MAX_TEXT).contains(&count) {
         return None;
@@ -45,12 +49,18 @@ fn table(
     let len = count.checked_mul(4)?;
     let [a, s, x] = [arr, sub, xor].map(|v| file_offset(sections, v, len));
     let (a, s, x) = (a?, s?, x?);
+    *budget = budget.checked_sub(count)?;
     let mut text = Vec::with_capacity(count);
     for i in 0..count {
         let j = i.checked_mul(4)?;
         let value = u32_le(data, a.checked_add(j)?)?.wrapping_sub(u32_le(data, s.checked_add(j)?)?)
             ^ u32_le(data, x.checked_add(j)?)?;
-        text.push(value.to_le_bytes()[0]);
+        let byte = value.to_le_bytes()[0];
+        // Stop at the first byte that is not hex rather than at the end.
+        if !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        text.push(byte);
     }
     Some(Text {
         data: unhex(&text)?,
@@ -116,7 +126,14 @@ pub fn recover(data: &[u8]) -> Vec<Text> {
 /// The sequential loop: sub and xor table addresses are loaded into
 /// r15/r13 and the data table into rax; the same r12 index is used in all
 /// three operations, and the result goes to `push_back`.
-fn sequential(data: &[u8], sections: &[Section], code: &[u8], va: u64, pos: usize) -> Option<Text> {
+fn sequential(
+    data: &[u8],
+    sections: &[Section],
+    code: &[u8],
+    va: u64,
+    pos: usize,
+    budget: &mut usize,
+) -> Option<Text> {
     if bytes(code, pos, 3)? != [0x4c, 0x8d, 0x3d] || bytes(code, pos + 7, 3)? != [0x4c, 0x8d, 0x2d]
     {
         return None;
@@ -146,12 +163,19 @@ fn sequential(data: &[u8], sections: &[Section], code: &[u8], va: u64, pos: usiz
             _ => {}
         }
     }
-    table(data, sections, rip(code, va, q)?, sub, xor, count?)
+    table(data, sections, rip(code, va, q)?, sub, xor, count?, budget)
 }
 
 /// The permuted loop: rcx is an index permutation; rdx/rsi/rdi hold the
 /// three operand tables; each decoded byte is stored at its index.
-fn permuted(data: &[u8], sections: &[Section], code: &[u8], va: u64, pos: usize) -> Option<Text> {
+fn permuted(
+    data: &[u8],
+    sections: &[Section],
+    code: &[u8],
+    va: u64,
+    pos: usize,
+    budget: &mut usize,
+) -> Option<Text> {
     let loads = [
         (pos, [0x48, 0x8d, 0x0d]),
         (pos + 7, [0x48, 0x8d, 0x15]),
@@ -170,15 +194,7 @@ fn permuted(data: &[u8], sections: &[Section], code: &[u8], va: u64, pos: usize)
     if !(16..=MAX_TEXT).contains(&n) || sub.checked_sub(xor) != u64::try_from(n * 4).ok() {
         return None;
     }
-    let order_offset = file_offset(sections, order, n * 4)?;
-    let mut seen = vec![false; n];
-    for i in 0..n {
-        let idx = usize::try_from(u32_le(data, order_offset + i * 4)?).ok()?;
-        match seen.get_mut(idx) {
-            Some(slot) if !*slot => *slot = true,
-            _ => return None,
-        }
-    }
+    // The fixed-size instruction check comes before the table-sized one.
     let window = code.get(pos..(pos + 160).min(code.len()))?;
     if !window.windows(12).any(|w| {
         w == [
@@ -187,7 +203,17 @@ fn permuted(data: &[u8], sections: &[Section], code: &[u8], va: u64, pos: usize)
     }) {
         return None;
     }
-    table(data, sections, arr, sub, xor, n)
+    let order_offset = file_offset(sections, order, n * 4)?;
+    *budget = budget.checked_sub(n)?;
+    let mut seen = vec![false; n];
+    for i in 0..n {
+        let idx = usize::try_from(u32_le(data, order_offset + i * 4)?).ok()?;
+        match seen.get_mut(idx) {
+            Some(slot) if !*slot => *slot = true,
+            _ => return None,
+        }
+    }
+    table(data, sections, arr, sub, xor, n, budget)
 }
 
 fn recover_sections(data: &[u8], sections: &[Section]) -> Vec<Text> {
@@ -201,12 +227,20 @@ fn recover_sections(data: &[u8], sections: &[Section]) -> Vec<Text> {
         return Vec::new();
     };
     let mut tables = Vec::new();
+    let mut budget = MAX_WORDS;
     for pos in 0..code.len() {
         if tables.len() == MAX_TABLES {
             break;
         }
-        tables.extend(sequential(data, sections, code, text.vaddr, pos));
-        tables.extend(permuted(data, sections, code, text.vaddr, pos));
+        tables.extend(sequential(
+            data,
+            sections,
+            code,
+            text.vaddr,
+            pos,
+            &mut budget,
+        ));
+        tables.extend(permuted(data, sections, code, text.vaddr, pos, &mut budget));
     }
     // A 64-byte table is an alphabet; every other table may be text in it.
     let mut result: Vec<Text> = Vec::new();
@@ -225,12 +259,15 @@ fn recover_sections(data: &[u8], sections: &[Section]) -> Vec<Text> {
     result
 }
 
+/// How every inline AppleScript invocation starts.
+pub(crate) const INLINE_PREFIX: &str = "osascript -e '";
+
 /// The script inside a complete single-quoted `osascript -e '…'`
 /// invocation, optionally backgrounded. Shell tails and incomplete
 /// wrappers are never taken for script source.
 #[must_use]
 pub fn inline_applescript(command: &str) -> Option<&str> {
-    let body = command.strip_prefix("osascript -e '")?;
+    let body = command.strip_prefix(INLINE_PREFIX)?;
     body.strip_suffix("'&")
         .or_else(|| body.strip_suffix("' &"))
         .or_else(|| body.strip_suffix('\''))
@@ -372,6 +409,18 @@ pub(crate) mod tests {
         corrupted = data.clone();
         corrupted[100 + 32 + 5] = 0x03;
         assert!(recover_sections(&corrupted, &sections).is_empty());
+    }
+
+    /// Loop sites can repeat every few bytes, each naming a table that fails
+    /// only at its end, so table reads draw on one budget per image.
+    #[test]
+    fn table_reads_are_budgeted() {
+        let (data, sections) = fixture(b"osascript -e 'budget'", false);
+        let code = &data[..512];
+        assert!(sequential(&data, &sections, code, 4096, 0, &mut 127).is_none());
+        let mut budget = MAX_WORDS;
+        assert!(sequential(&data, &sections, code, 4096, 0, &mut budget).is_some());
+        assert_eq!(budget, MAX_WORDS - 128);
     }
 
     #[test]

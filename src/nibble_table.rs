@@ -4,6 +4,10 @@
 //! nibble must be 0–15, and the input is at most 1 MiB, which keeps
 //! ordinary CSV data out.
 
+use std::sync::LazyLock;
+
+use aho_corasick::AhoCorasick;
+
 use crate::Language;
 
 /// The bytes a nibble table rebuilds.
@@ -19,6 +23,15 @@ pub struct Table {
 
 /// Shortest rebuilt payload worth returning.
 const MIN_PAYLOAD: usize = 24;
+
+/// The markers each recipe needs, in either case: PowerShell's `AddScript`
+/// and `[int]`, VBScript's `Chr(CLng(` and a line starting `Execute `.
+static MARKERS: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(["addscript", "[int]", "chr(clng(", "\nexecute "])
+        .ok()
+});
 
 /// `hi * 16 + lo`, or `None` when either is not a nibble.
 fn byte(lo: &str, hi: &str) -> Option<u8> {
@@ -82,14 +95,23 @@ pub fn recover(data: &[u8]) -> Option<Table> {
     if data.len() > 1024 * 1024 {
         return None;
     }
+    // One pass over the bytes, before any UTF-8 validation or copy. The
+    // markers cannot overlap one another, so no occurrence is skipped.
+    let mut found = [false; 4];
+    for marker in MARKERS.as_ref()?.find_iter(data) {
+        if let Some(seen) = found.get_mut(marker.pattern().as_usize()) {
+            *seen = true;
+        }
+    }
+    let language = match found {
+        [true, true, ..] => Language::PowerShell,
+        [.., true, true] => Language::VbScript,
+        _ => return None,
+    };
     let source = std::str::from_utf8(data).ok()?;
-    let lower = source.to_ascii_lowercase();
-    let (language, (offset, data)) = if lower.contains("addscript") && lower.contains("[int]") {
-        (Language::PowerShell, powershell(source)?)
-    } else if lower.contains("chr(clng(") && lower.contains("\nexecute ") {
-        (Language::VbScript, vbscript(source)?)
-    } else {
-        return None;
+    let (offset, data) = match language {
+        Language::PowerShell => powershell(source)?,
+        _ => vbscript(source)?,
     };
     (data.len() >= MIN_PAYLOAD).then_some(Table {
         offset,

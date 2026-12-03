@@ -444,4 +444,23 @@ const hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let payloads = extract_aes_payloads(&content);
         assert!(payloads.is_empty(), "Should reject binary content");
     }
+
+    /// Each repeated decipher call used to decrypt the blob again and keep
+    /// another copy of the plaintext.
+    #[test]
+    fn test_repeated_decipher_calls_decrypt_once() {
+        let key = b"wDO6YyTm6DL0T0zJ0SXhUql5Mo0pdlSz";
+        let iv = hex::decode("dfc1fefb224b2a757b7d3d97a93a1db9").unwrap();
+        let payload = b"const os = require('os'); function run() { return os.homedir(); }";
+        let ciphertext = encrypt_aes_256_cbc(payload, key, &iv).unwrap();
+        let call = r#"createDecipheriv("aes-256-cbc", "wDO6YyTm6DL0T0zJ0SXhUql5Mo0pdlSz", Buffer.from("dfc1fefb224b2a757b7d3d97a93a1db9", "hex"));"#;
+        let content = format!(
+            "{}\nd.update(\"{}\", \"hex\", \"utf8\");",
+            call.repeat(1000),
+            hex::encode(&ciphertext)
+        );
+        let payloads = extract_aes_payloads(content.as_bytes());
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].data, payload);
+    }
 }

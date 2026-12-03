@@ -36,14 +36,14 @@ pub struct AesExtractedPayload {
     pub algorithm: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct AesParams<'a> {
     algorithm: &'a str,
     key: AesKey<'a>,
     iv: [u8; 16],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AesKey<'a> {
     Aes128(&'a [u8; 16]),
     Aes256(&'a [u8; 32]),
@@ -83,6 +83,15 @@ const MIN_CIPHERTEXT_HEX_LEN: usize = 64;
 
 /// Maximum ciphertext length to prevent memory issues (10MB decoded)
 const MAX_CIPHERTEXT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Most ciphertext bytes decrypted per input, across every key, blob and
+/// nested layer. Every key is tried on every blob, so without it a file of
+/// many keys and blobs costs their product, and each decrypted copy is kept.
+const MAX_DECRYPTED_BYTES: usize = 64 * 1024 * 1024;
+
+/// What one attempt costs against [`MAX_DECRYPTED_BYTES`] beyond its
+/// ciphertext (key schedule, allocation), so many tiny blobs stay bounded.
+const ATTEMPT_OVERHEAD: usize = 1024;
 
 // Pre-compiled regexes for pattern matching
 static RE_CREATE_DECIPHERIV: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -135,6 +144,9 @@ static PYTHON_INDICATORS: LazyLock<Option<AhoCorasick>> =
 /// Extract AES parameters from JavaScript/TypeScript content
 fn extract_aes_params(content: &str) -> Vec<AesParams<'_>> {
     let mut params = Vec::new();
+    // A repeated call decrypts nothing new; trying it again only repeats work
+    // and output.
+    let mut seen = std::collections::HashSet::new();
     let Some(regex) = RE_CREATE_DECIPHERIV.as_ref() else {
         return params;
     };
@@ -153,26 +165,16 @@ fn extract_aes_params(content: &str) -> Vec<AesParams<'_>> {
         };
 
         let key = key_str.as_bytes();
-        match algorithm.to_ascii_lowercase().as_str() {
-            "aes-128-cbc" | "aes128" => {
-                if let Ok(key) = <&[u8; 16]>::try_from(key) {
-                    params.push(AesParams {
-                        algorithm,
-                        key: AesKey::Aes128(key),
-                        iv,
-                    });
-                }
+        let key = match algorithm.to_ascii_lowercase().as_str() {
+            "aes-128-cbc" | "aes128" => <&[u8; 16]>::try_from(key).ok().map(AesKey::Aes128),
+            "aes-256-cbc" | "aes256" => <&[u8; 32]>::try_from(key).ok().map(AesKey::Aes256),
+            _ => None,
+        };
+        if let Some(key) = key {
+            let param = AesParams { algorithm, key, iv };
+            if seen.insert(param) {
+                params.push(param);
             }
-            "aes-256-cbc" | "aes256" => {
-                if let Ok(key) = <&[u8; 32]>::try_from(key) {
-                    params.push(AesParams {
-                        algorithm,
-                        key: AesKey::Aes256(key),
-                        iv,
-                    });
-                }
-            }
-            _ => {}
         }
     }
 
@@ -189,13 +191,11 @@ fn extract_ciphertext_blobs(content: &str) -> Vec<CiphertextBlob> {
     // First try to find .update("hex", "hex", "utf8") pattern
     for caps in update_regex.captures_iter(content) {
         let hex_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        if hex_str.len() < MIN_CIPHERTEXT_HEX_LEN {
+        if !(MIN_CIPHERTEXT_HEX_LEN..=2 * MAX_CIPHERTEXT_BYTES).contains(&hex_str.len()) {
             continue;
         }
 
-        if let Ok(data) = hex::decode(hex_str)
-            && data.len() <= MAX_CIPHERTEXT_BYTES
-        {
+        if let Ok(data) = hex::decode(hex_str) {
             blobs.push(CiphertextBlob {
                 data,
                 offset: caps.get(0).map(|m| m.start()).unwrap_or(0),
@@ -211,7 +211,7 @@ fn extract_ciphertext_blobs(content: &str) -> Vec<CiphertextBlob> {
 
         for caps in hex_regex.captures_iter(content) {
             let hex_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            if hex_str.len() < MIN_CIPHERTEXT_HEX_LEN {
+            if !(MIN_CIPHERTEXT_HEX_LEN..=2 * MAX_CIPHERTEXT_BYTES).contains(&hex_str.len()) {
                 continue;
             }
 
@@ -221,7 +221,6 @@ fn extract_ciphertext_blobs(content: &str) -> Vec<CiphertextBlob> {
             }
 
             if let Ok(data) = hex::decode(hex_str)
-                && data.len() <= MAX_CIPHERTEXT_BYTES
                 && data.len() % 16 == 0
             {
                 // AES block size check
@@ -251,10 +250,9 @@ pub fn decrypt_aes_256_cbc(ciphertext: &[u8], key: &[u8], iv: &[u8]) -> Option<V
     let cipher = Aes256CbcDec::new(&key_array.into(), &iv_array.into());
     let mut buf = ciphertext.to_vec();
 
-    cipher
-        .decrypt_padded::<Pkcs7>(&mut buf)
-        .ok()
-        .map(<[u8]>::to_vec)
+    let len = cipher.decrypt_padded::<Pkcs7>(&mut buf).ok()?.len();
+    buf.truncate(len);
+    Some(buf)
 }
 
 /// Decrypt AES-128-CBC ciphertext
@@ -272,10 +270,9 @@ pub fn decrypt_aes_128_cbc(ciphertext: &[u8], key: &[u8], iv: &[u8]) -> Option<V
     let cipher = Aes128CbcDec::new(&key_array.into(), &iv_array.into());
     let mut buf = ciphertext.to_vec();
 
-    cipher
-        .decrypt_padded::<Pkcs7>(&mut buf)
-        .ok()
-        .map(<[u8]>::to_vec)
+    let len = cipher.decrypt_padded::<Pkcs7>(&mut buf).ok()?.len();
+    buf.truncate(len);
+    Some(buf)
 }
 
 /// Try to decrypt ciphertext with given params
@@ -396,8 +393,14 @@ pub fn extract_aes_payloads(content: &[u8]) -> Vec<AesExtractedPayload> {
     }
 
     // Try all combinations of params and ciphertext
+    let mut budget = MAX_DECRYPTED_BYTES;
     for params in &params_list {
         for blob in &ciphertext_list {
+            let Some(left) = budget.checked_sub(blob.data.len() + ATTEMPT_OVERHEAD) else {
+                tracing::debug!("AES payload search hit its work budget");
+                return payloads;
+            };
+            budget = left;
             if let Some(decrypted) = try_decrypt(&blob.data, params) {
                 // Validate the decrypted content
                 if !validate_decrypted_content(&decrypted) {
@@ -409,7 +412,7 @@ pub fn extract_aes_payloads(content: &[u8]) -> Vec<AesExtractedPayload> {
 
                 // Try nested decryption (up to MAX_RECURSION_DEPTH)
                 let (final_decrypted, encoding_chain) =
-                    decrypt_nested(&decrypted, vec![params.algorithm.to_owned()], 1);
+                    decrypt_nested(decrypted, vec![params.algorithm.to_owned()], 1, &mut budget);
                 let preview = generate_preview(&final_decrypted);
 
                 payloads.push(AesExtractedPayload {
@@ -432,37 +435,44 @@ pub fn extract_aes_payloads(content: &[u8]) -> Vec<AesExtractedPayload> {
 }
 
 /// Recursively try to decrypt nested AES payloads
-fn decrypt_nested(data: &[u8], chain: Vec<String>, depth: usize) -> (Vec<u8>, Vec<String>) {
-    if depth >= MAX_RECURSION_DEPTH {
-        return (data.to_vec(), chain);
+fn decrypt_nested(
+    data: Vec<u8>,
+    mut chain: Vec<String>,
+    depth: usize,
+    budget: &mut usize,
+) -> (Vec<u8>, Vec<String>) {
+    if depth >= MAX_RECURSION_DEPTH
+        // Like the outer pass, skip the regexes without a decipher call.
+        || memchr::memmem::find(&data, b"createDecipheriv").is_none()
+    {
+        return (data, chain);
     }
 
     // Try to find AES patterns in decrypted content
-    let Ok(content_str) = std::str::from_utf8(data) else {
-        return (data.to_vec(), chain);
+    let Ok(content_str) = std::str::from_utf8(&data) else {
+        return (data, chain);
     };
 
     let params_list = extract_aes_params(content_str);
     let ciphertext_list = extract_ciphertext_blobs(content_str);
 
-    if params_list.is_empty() || ciphertext_list.is_empty() {
-        return (data.to_vec(), chain);
-    }
-
     // Try first valid decryption
     for params in &params_list {
         for blob in &ciphertext_list {
+            let Some(left) = budget.checked_sub(blob.data.len() + ATTEMPT_OVERHEAD) else {
+                return (data, chain);
+            };
+            *budget = left;
             if let Some(decrypted) = try_decrypt(&blob.data, params)
                 && validate_decrypted_content(&decrypted)
             {
-                let mut new_chain = chain;
-                new_chain.push(params.algorithm.to_owned());
-                return decrypt_nested(&decrypted, new_chain, depth + 1);
+                chain.push(params.algorithm.to_owned());
+                return decrypt_nested(decrypted, chain, depth + 1, budget);
             }
         }
     }
 
-    (data.to_vec(), chain)
+    (data, chain)
 }
 
 #[cfg(test)]

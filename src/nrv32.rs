@@ -221,9 +221,14 @@ pub fn recover(data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         // The stub follows its own compressed stream. Restrict the search to the
         // final 64 KiB of each backed section and require the NRV loop as well as
         // the source/destination address setup and branch-restoration implementation.
-        for pos in body.len().saturating_sub(65536)..body.len().saturating_sub(272) {
-            if body.get(pos..pos + 2) != Some(&[0x60, 0xbe])
-                || body.get(pos + 6..pos + 8) != Some(&[0x8d, 0xbe])
+        let start = body.len().saturating_sub(65536);
+        let end = body.len().saturating_sub(272);
+        let tail = body.get(start..).unwrap_or_default();
+        for pos in memchr::memmem::find_iter(tail, &[0x60, 0xbe])
+            .map(|at| start + at)
+            .take_while(|&pos| pos < end)
+        {
+            if body.get(pos + 6..pos + 8) != Some(&[0x8d, 0xbe])
                 || body.get(pos + 12..pos + 17) != Some(&[0x57, 0x83, 0xcd, 0xff, 0xeb])
             {
                 continue;

@@ -22,7 +22,10 @@ pub fn recover(b: &[u8]) -> Option<Member> {
     crate::fragment_gcm_pe::layout(b)?;
     let mut keys = Vec::new();
     // MOV stack immediate; ADD same stack slot. Operands vary between builds.
-    for p in b.windows(16) {
+    for at in memchr::memmem::find_iter(b, &[0xc7, 0x44, 0x24]) {
+        let Some(p) = b.get(at..at + 16) else {
+            break;
+        };
         if let [
             0xc7,
             0x44,
@@ -37,7 +40,7 @@ pub fn recover(b: &[u8]) -> Option<Member> {
             0x24,
             again,
             ..,
-        ] = *p
+        ] = p
             && slot == again
         {
             let k = u32_le(p, 4)?.wrapping_add(u32_le(p, 12)?).to_le_bytes();
@@ -54,7 +57,12 @@ pub fn recover(b: &[u8]) -> Option<Member> {
     }
     let mut work = 0usize;
     for at in 0..b.len().saturating_sub(16) {
-        if u32_le(b, at + 4) != Some(0) || u32_le(b, at + 8) != Some(0) {
+        // Cheapest test first, so zero padding is skipped in one compare:
+        // the length (at most 8 MiB) has a zero high byte, then hex follows.
+        if !matches!(b.get(at + 15..at + 17), Some(&[0, h]) if h.is_ascii_hexdigit())
+            || u32_le(b, at + 4) != Some(0)
+            || u32_le(b, at + 8) != Some(0)
+        {
             continue;
         }
         let n = u32_le(b, at + 12)? as usize;

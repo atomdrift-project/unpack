@@ -46,36 +46,52 @@ fn rip_target(code: &[u8], code_va: u64, pos: usize) -> Option<u64> {
         .checked_add_signed(i64::from(displacement))
 }
 
+/// HMAC-SHA256 under one key, with both padded key blocks absorbed once,
+/// so each message costs two compressions instead of four.
+struct Hmac {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Hmac {
+    fn new(key: &[u8]) -> Self {
+        let hashed;
+        let key = if key.len() > 64 {
+            hashed = Sha256::digest(key);
+            hashed.as_slice()
+        } else {
+            key
+        };
+        let mut padded = [0u8; 64];
+        for (slot, &byte) in padded.iter_mut().zip(key) {
+            *slot = byte;
+        }
+        Self {
+            inner: Sha256::new().chain_update(padded.map(|b| b ^ 0x36)),
+            outer: Sha256::new().chain_update(padded.map(|b| b ^ 0x5c)),
+        }
+    }
+
+    fn mac(&self, message: &[u8]) -> [u8; 32] {
+        let inner = self.inner.clone().chain_update(message).finalize();
+        self.outer.clone().chain_update(inner).finalize().into()
+    }
+}
+
 /// HMAC-SHA256.
 fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let hashed;
-    let key = if key.len() > 64 {
-        hashed = Sha256::digest(key);
-        hashed.as_slice()
-    } else {
-        key
-    };
-    let mut padded = [0u8; 64];
-    for (slot, &byte) in padded.iter_mut().zip(key) {
-        *slot = byte;
-    }
-    let mut inner = Sha256::new();
-    inner.update(padded.map(|b| b ^ 0x36));
-    inner.update(message);
-    let mut outer = Sha256::new();
-    outer.update(padded.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    Hmac::new(key).mac(message)
 }
 
 /// One-block PBKDF2-HMAC-SHA256.
 fn derive_key(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mac = Hmac::new(password);
     let mut input = salt.to_vec();
     input.extend_from_slice(&1u32.to_be_bytes());
-    let mut current = hmac(password, &input);
+    let mut current = mac.mac(&input);
     let mut result = current;
     for _ in 1..iterations {
-        current = hmac(password, &current);
+        current = mac.mac(&current);
         for (out, next) in result.iter_mut().zip(current) {
             *out ^= next;
         }
@@ -125,6 +141,15 @@ fn nonce_site(window: &[u8; 180]) -> Option<(usize, [u8; 17])> {
     Some((count, info))
 }
 
+/// The `inc ebp; cmp ebp, imm32` that compares against the iteration count.
+const ITERATION_COMPARE: [u8; 4] = [0xff, 0xc5, 0x81, 0xfd];
+/// Most distinct iteration counts the code may compare against.
+const MAX_ITERATION_CANDIDATES: usize = 4;
+/// Most ciphertext bytes authenticated per file, across every nonce site
+/// and key: hostile code can repeat a site thousands of times, each naming
+/// megabytes of ciphertext that fail authentication only after a full pass.
+const MAX_AUTHENTICATED: usize = 64 * 1024 * 1024;
+
 /// Recover only envelopes whose every AEAD tag validates, within fixed
 /// bounds: a 32 MiB file, a 2 MiB `__text`, at most four scripts.
 #[must_use]
@@ -145,10 +170,15 @@ pub fn recover(data: &[u8]) -> Vec<Script> {
     else {
         return recovered;
     };
+    // Every envelope loads its PBKDF2 iteration count with this compare;
+    // without one there is nothing to derive, so skip hashing the code.
+    if memchr::memmem::find(code, &ITERATION_COMPARE).is_none() {
+        return recovered;
+    }
     let digest = Sha256::digest(code);
     // The envelope stores the live text digest after its eight-byte root seed
     // and alignment padding. Require code references to both root and salt.
-    let Some(digest_offset) = data.windows(32).position(|w| w == digest.as_slice()) else {
+    let Some(digest_offset) = memchr::memmem::find(data, digest.as_slice()) else {
         return recovered;
     };
     let (Some(root_offset), Some(salt_offset)) =
@@ -167,30 +197,34 @@ pub fn recover(data: &[u8]) -> Vec<Script> {
     let mut has_root = false;
     let mut has_salt = false;
     let mut iteration_candidates = Vec::new();
-    for pos in 0..code.len().saturating_sub(8) {
-        let Some(head) = code.get(pos..pos + 8) else {
-            break;
-        };
-        if head.starts_with(&[0x48, 0x8b, 0x15]) {
-            has_root |= rip_target(code, text.vaddr, pos)
+    for (pos, head) in code.windows(8).enumerate() {
+        // Each section lookup walks the section table, so stop resolving a
+        // reference once it is found.
+        if !has_root && head.starts_with(&[0x48, 0x8b, 0x15]) {
+            has_root = rip_target(code, text.vaddr, pos)
                 .and_then(|va| address_offset(&sections, va))
                 == Some(root_offset);
         }
-        if head.starts_with(&[0x0f, 0x28, 0x05]) {
-            has_salt |= rip_target(code, text.vaddr, pos)
+        if !has_salt && head.starts_with(&[0x0f, 0x28, 0x05]) {
+            has_salt = rip_target(code, text.vaddr, pos)
                 .and_then(|va| address_offset(&sections, va))
                 == Some(salt_offset);
         }
-        if let Some((&[0xff, 0xc5, 0x81, 0xfd], immediate)) = head.split_first_chunk::<4>()
+        if let Some((&ITERATION_COMPARE, immediate)) = head.split_first_chunk::<4>()
             && let Some(bytes) = immediate.first_chunk::<4>()
         {
             let iterations = u32::from_le_bytes(*bytes);
             if (1..=250_000).contains(&iterations) && !iteration_candidates.contains(&iterations) {
+                // More than four candidates is not an envelope; stopping
+                // here also keeps the `contains` scan constant-time.
+                if iteration_candidates.len() == MAX_ITERATION_CANDIDATES {
+                    return recovered;
+                }
                 iteration_candidates.push(iterations);
             }
         }
     }
-    if !has_root || !has_salt || iteration_candidates.is_empty() || iteration_candidates.len() > 4 {
+    if !has_root || !has_salt || iteration_candidates.is_empty() {
         return recovered;
     }
     let mut password = [0u8; 36];
@@ -201,6 +235,7 @@ pub fn recover(data: &[u8]) -> Vec<Script> {
         .iter()
         .map(|&i| (i, derive_key(&password, salt, i)))
         .collect();
+    let mut budget = MAX_AUTHENTICATED;
     // Literal nonce stores, followed by three RIP-relative indexed tables.
     // Layout offsets describe instruction operands, never sample file offsets.
     for (pos, window) in code.array_windows::<180>().enumerate() {
@@ -220,7 +255,9 @@ pub fn recover(data: &[u8]) -> Vec<Script> {
             count,
         };
         for &(iterations, key) in &keys {
-            let Some(payload) = decrypt_segments(data, &sections, &key, &mut info, &tables) else {
+            let Some(payload) =
+                decrypt_segments(data, &sections, &key, &mut info, &tables, &mut budget)
+            else {
                 continue;
             };
             if payload.starts_with(b"Fasd")
@@ -259,6 +296,7 @@ fn decrypt_segments(
     key: &[u8; 32],
     info: &mut [u8; 17],
     tables: &Tables,
+    budget: &mut usize,
 ) -> Option<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new_from_slice(key).ok()?;
     let mut result = Vec::new();
@@ -272,6 +310,7 @@ fn decrypt_segments(
         if size == 0 || result.len().checked_add(size)? > 8 * 1024 * 1024 {
             return None;
         }
+        *budget = budget.checked_sub(size)?;
         let mut chunk = range(data, cp, size)?.to_vec();
         chunk.extend_from_slice(range(data, tp, 16)?);
         *info.last_mut()? = u8::try_from(index).ok()?;

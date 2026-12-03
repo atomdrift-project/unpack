@@ -133,6 +133,10 @@ fn authenticated(blob: &[u8], mac_key: &[u8]) -> bool {
 /// image, keyed by the `SKC3` configuration resource beside it.
 pub fn recover(data: &[u8]) -> Option<Vec<u8>> {
     let members = resources(data)?;
+    // Every configuration re-hashes every blob under its own MAC key; the
+    // bytes hashed are bounded so repeated configurations cannot square the
+    // work. The blobs are disjoint parts of `data`, so four full passes fit.
+    let mut budget = data.len().saturating_mul(4);
     for cfg in members
         .iter()
         .filter(|v| v.len() >= 84 && v.len() <= 16384 && v.starts_with(b"SKC3"))
@@ -144,6 +148,7 @@ pub fn recover(data: &[u8]) -> Option<Vec<u8>> {
             continue;
         };
         for blob in &members {
+            budget = budget.checked_sub(blob.len())?;
             if !authenticated(blob, mac_key) {
                 continue;
             }

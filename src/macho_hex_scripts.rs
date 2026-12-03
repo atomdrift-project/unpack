@@ -4,7 +4,7 @@
 //! `osascript -e '…'` invocation.
 
 use crate::image;
-use crate::macho_integer_tables::{Text, inline_applescript};
+use crate::macho_integer_tables::{INLINE_PREFIX, Text, inline_applescript};
 use crate::primitives::{rc4, unhex};
 
 /// Largest section any recoverer reads.
@@ -13,20 +13,30 @@ const MAX_SECTION: usize = 4 * 1024 * 1024;
 const RC4_BUDGET: usize = 64 * 1024 * 1024;
 /// Largest input any recoverer reads.
 const MAX_INPUT: usize = 32 * 1024 * 1024;
+/// Hex bytes the split-string search may decode per file: each run is
+/// re-decoded as it grows, which is quadratic in the run's length.
+const JOIN_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Each section's name, file offset and bytes, for sections of at most
 /// [`MAX_SECTION`] bytes. A range is returned once even when several section
-/// headers alias it, so a hostile header list cannot multiply the work.
+/// headers alias it, and the sections returned hold at most as many bytes as
+/// the input, as a well-formed image's do, so a hostile header list of
+/// overlapping sections cannot multiply the work.
 fn sections(data: &[u8]) -> Vec<(String, usize, &[u8])> {
     if data.len() > MAX_INPUT {
         return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
+    let mut budget = data.len();
     image::macho(data)
         .unwrap_or_default()
         .into_iter()
         .filter(|s| s.size <= MAX_SECTION && seen.insert((s.offset, s.size)))
-        .filter_map(|s| Some((s.name.clone(), s.offset, s.bytes(data)?)))
+        .filter_map(|s| {
+            let bytes = s.bytes(data)?;
+            budget = budget.checked_sub(bytes.len())?;
+            Some((s.name, s.offset, bytes))
+        })
         .collect()
 }
 
@@ -67,6 +77,14 @@ fn recover_strings(data: &[u8], base: usize, budget: &mut usize) -> Vec<Text> {
                 return result;
             };
             *budget = left;
+            // RC4 is a stream cipher: a wrong key shows in the first bytes.
+            let prefix = INLINE_PREFIX.as_bytes();
+            if cipher
+                .get(..prefix.len())
+                .is_none_or(|head| rc4(head, key) != prefix)
+            {
+                continue;
+            }
             let plain = rc4(&cipher, key);
             if std::str::from_utf8(&plain).is_ok_and(|text| inline_applescript(text).is_some()) {
                 result.push(Text {
@@ -126,9 +144,14 @@ fn custom_base64(data: &[u8], alphabet: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The decoded script, when `encoded` decodes over one of `alphabets` to a
-/// complete inline AppleScript invocation.
+/// complete inline AppleScript invocation. Each alphabet decodes a short
+/// prefix before the whole text.
 fn decode_script(encoded: &[u8], alphabets: &[&[u8]]) -> Option<Vec<u8>> {
+    let head = encoded.get(..encoded.len().min(32)).unwrap_or_default();
     alphabets.iter().find_map(|alphabet| {
+        custom_base64(head, alphabet)?
+            .starts_with(INLINE_PREFIX.as_bytes())
+            .then_some(())?;
         let decoded = custom_base64(encoded, alphabet)?;
         std::str::from_utf8(&decoded)
             .ok()
@@ -137,7 +160,7 @@ fn decode_script(encoded: &[u8], alphabets: &[&[u8]]) -> Option<Vec<u8>> {
     })
 }
 
-fn recover_custom_strings(data: &[u8], base: usize) -> Vec<Text> {
+fn recover_custom_strings(data: &[u8], base: usize, budget: &mut usize) -> Vec<Text> {
     let mut alphabets: Vec<&[u8]> = Vec::new();
     let mut payloads = Vec::new();
     for (offset, part) in c_strings(data) {
@@ -160,6 +183,9 @@ fn recover_custom_strings(data: &[u8], base: usize) -> Vec<Text> {
             })
         })
         .collect();
+    if alphabets.is_empty() {
+        return out;
+    }
     // Some launchers store consecutive slices of the encoded text as
     // separate C strings. Reassemble a bounded run in file order; accept a
     // result only when the complete interpreter wrapper is recovered.
@@ -187,19 +213,18 @@ fn recover_custom_strings(data: &[u8], base: usize) -> Vec<Text> {
         if count < 4 || !joined.len().is_multiple_of(2) {
             continue;
         }
+        let Some(left) = budget.checked_sub(joined.len()) else {
+            tracing::debug!(
+                offset = base + run_start,
+                "Mach-O split custom-base64 search hit its work budget"
+            );
+            break;
+        };
+        *budget = left;
         let Some(encoded) = unhex(&joined) else {
             continue;
         };
-        // Decode a short prefix before the whole run.
-        let head = encoded.get(..encoded.len().min(32)).unwrap_or_default();
-        let plausible: Vec<&[u8]> = alphabets
-            .iter()
-            .copied()
-            .filter(|alphabet| {
-                custom_base64(head, alphabet).is_some_and(|p| p.starts_with(b"osascript -e '"))
-            })
-            .collect();
-        if let Some(decoded) = decode_script(&encoded, &plausible) {
+        if let Some(decoded) = decode_script(&encoded, &alphabets) {
             out.push(Text {
                 data: decoded,
                 offset: base + run_start,
@@ -214,10 +239,11 @@ fn recover_custom_strings(data: &[u8], base: usize) -> Vec<Text> {
 /// `__cstring`, whole or split across consecutive strings.
 #[must_use]
 pub fn recover_custom(data: &[u8]) -> Vec<Text> {
+    let mut budget = JOIN_BUDGET;
     sections(data)
         .into_iter()
         .filter(|(name, _, _)| name.ends_with("__cstring"))
-        .flat_map(|(_, start, bytes)| recover_custom_strings(bytes, start))
+        .flat_map(|(_, start, bytes)| recover_custom_strings(bytes, start, &mut budget))
         .collect()
 }
 
@@ -227,10 +253,15 @@ fn decode_lcg(cipher: &[u8], seed: u32, multiplier: u32, modulus: u32) -> Option
     }
     let mut state = seed;
     let mut out = Vec::with_capacity(cipher.len());
-    for &b in cipher {
+    let prefix = INLINE_PREFIX.as_bytes();
+    for (i, &b) in cipher.iter().enumerate() {
         let byte = b ^ state.to_le_bytes()[0];
         if byte == 0 {
             break;
+        }
+        // A wrong key shows within the wrapper's first bytes.
+        if prefix.get(i).is_some_and(|&expected| expected != byte) {
+            return None;
         }
         out.push(byte);
         state = state.wrapping_mul(multiplier) % modulus;
@@ -363,7 +394,7 @@ mod tests {
         let custom = encode(plain.as_bytes(), &alphabet);
         let hex = hex::encode(&custom);
         let input = [alphabet.as_slice(), b"\0", hex.as_bytes(), b"\0"].concat();
-        let found = recover_custom_strings(&input, 0);
+        let found = recover_custom_strings(&input, 0, &mut { JOIN_BUDGET });
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].data, plain.as_bytes());
         assert!(custom_base64(&custom, &[b'A'; 64]).is_none());
@@ -375,11 +406,45 @@ mod tests {
         }
         split.extend_from_slice(&alphabet);
         split.push(0);
-        let split_found = recover_custom_strings(&split, 0);
+        let split_found = recover_custom_strings(&split, 0, &mut { JOIN_BUDGET });
         assert_eq!(split_found.len(), 1);
         assert_eq!(split_found[0].data, plain.as_bytes());
         split[10] = b'Z';
-        assert!(recover_custom_strings(&split, 0).is_empty());
+        assert!(recover_custom_strings(&split, 0, &mut { JOIN_BUDGET }).is_empty());
+    }
+
+    /// Overlapping section headers may not make a recoverer read the input
+    /// more than once, nor may a split run be re-decoded without bound.
+    #[test]
+    fn overlapping_sections_and_split_runs_are_budgeted() {
+        let mut image = crate::image::tests::macho64();
+        for (i, (offset, size)) in [(0x100u32, 0x300u64), (0x180, 0x280)]
+            .into_iter()
+            .enumerate()
+        {
+            let s = 32 + 72 + i * 80;
+            image[s + 40..s + 48].copy_from_slice(&size.to_le_bytes());
+            image[s + 48..s + 52].copy_from_slice(&offset.to_le_bytes());
+        }
+        let found = sections(&image);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "__TEXT,__text");
+
+        let standard = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let plain = format!("osascript -e '{}'", "x".repeat(600));
+        let hex = hex::encode(encode(plain.as_bytes(), standard));
+        let mut split = Vec::new();
+        for chunk in hex.as_bytes().chunks(137) {
+            split.extend_from_slice(chunk);
+            split.push(0);
+        }
+        split.extend_from_slice(standard);
+        split.push(0);
+        assert_eq!(
+            recover_custom_strings(&split, 0, &mut { JOIN_BUDGET }).len(),
+            1
+        );
+        assert!(recover_custom_strings(&split, 0, &mut 1024).is_empty());
     }
 
     #[test]

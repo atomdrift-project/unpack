@@ -131,7 +131,9 @@ pub fn extract(
         Some([0xcf | 0xce, 0xfa, 0xed, 0xfe])
     );
     let decoder = zstd::stream::read::Decoder::new(frame)?.single_frame();
-    let mut reader = decoder.take(MAX_TOTAL + 1);
+    // Names are read a unit at a time; buffering the decoder's output keeps
+    // that from costing one decompression call per byte.
+    let mut reader = io::BufReader::new(decoder.take(MAX_TOTAL + 1));
     let mut total = 0u64;
     let mut names = HashSet::new();
     for count in 0..MAX_MEMBERS {

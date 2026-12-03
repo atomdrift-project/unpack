@@ -640,50 +640,61 @@ fn lz_decompress(units: &[u32], reset: u32, budget: &mut usize) -> Option<String
         index: 1,
         reset,
     };
-    let entry = |code: u32| char::from_u32(code).map(String::from);
-    let mut dictionary: Vec<String> = vec![String::new(); 3];
+    // Every entry is a byte span of `result`, as in the LZW decoder, so
+    // memory stays linear in the output (which `budget` bounds) rather than
+    // one allocation per code. Codes 0-2 are control codes, never looked up.
+    let mut dictionary: Vec<(usize, usize)> = vec![(0, 0); 3];
     let first = match bits.read(2)? {
-        0 => entry(bits.read(8)?)?,
-        1 => entry(bits.read(16)?)?,
+        0 => char::from_u32(bits.read(8)?)?,
+        1 => char::from_u32(bits.read(16)?)?,
         _ => return Some(String::new()),
     };
-    dictionary.push(first.clone());
-    let mut w = first.clone();
-    let mut result = first;
+    let mut result = String::from(first);
+    dictionary.push((0, first.len_utf8()));
+    let mut w = (0, first.len_utf8());
     let (mut enlarge, mut num_bits) = (4u32, 3u32);
     loop {
-        let mut code = bits.read(num_bits)?;
-        match code {
+        let code = bits.read(num_bits)?;
+        let start = result.len();
+        let lookup = match code {
             0 | 1 => {
-                let c = entry(bits.read(if code == 0 { 8 } else { 16 })?)?;
-                dictionary.push(c);
-                code = u32::try_from(dictionary.len() - 1).ok()?;
+                let c = char::from_u32(bits.read(if code == 0 { 8 } else { 16 })?)?;
+                *budget = budget.checked_sub(c.len_utf8())?;
+                result.push(c);
+                dictionary.push((start, c.len_utf8()));
                 enlarge = enlarge.checked_sub(1)?;
+                None
             }
             2 => return Some(result),
-            _ => {}
-        }
+            _ => Some(usize::try_from(code).ok()?),
+        };
         if enlarge == 0 {
             enlarge = 1u32.checked_shl(num_bits)?;
             num_bits += 1;
         }
-        let code = usize::try_from(code).ok()?;
-        let current = match dictionary.get(code) {
-            Some(known) => known.clone(),
-            None if code == dictionary.len() => {
-                let mut next = w.clone();
-                next.push(w.chars().next()?);
-                next
+        if let Some(code) = lookup {
+            let (from, len) = match dictionary.get(code) {
+                Some(&span) => span,
+                // The entry being defined: the previous phrase plus its own
+                // first character.
+                None if code == dictionary.len() => w,
+                None => return None,
+            };
+            result.get(from..from + len)?;
+            *budget = budget.checked_sub(len)?;
+            result.extend_from_within(from..from + len);
+            if code == dictionary.len() {
+                let first = result.get(w.0..)?.chars().next()?.len_utf8();
+                *budget = budget.checked_sub(first)?;
+                result.extend_from_within(w.0..w.0 + first);
             }
-            None => return None,
-        };
-        *budget = budget.checked_sub(current.len())?;
-        result.push_str(&current);
-        let mut added = w;
-        added.push(current.chars().next()?);
-        dictionary.push(added);
+        }
+        // The previous phrase plus this one's first character: contiguous,
+        // since this phrase was appended right after it.
+        let first = result.get(start..)?.chars().next()?.len_utf8();
+        dictionary.push((w.0, w.1 + first));
         enlarge = enlarge.checked_sub(1)?;
-        w = current;
+        w = (start, result.len() - start);
         if enlarge == 0 {
             enlarge = 1u32.checked_shl(num_bits)?;
             num_bits += 1;

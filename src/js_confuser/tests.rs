@@ -648,3 +648,149 @@ fn diagnose() {
         std::fs::write(out, found.source).unwrap();
     }
 }
+
+/// Fails if the work started at `started` was not cheap: generous enough for
+/// a debug build on a loaded host, far below what a super-linear regression
+/// costs on these inputs (minutes to hours).
+#[track_caller]
+fn assert_cheap(started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "took {elapsed:?}"
+    );
+}
+
+#[test]
+fn hostile_nesting_fails_closed() {
+    // Each would recurse once per level; unbounded, they overflow the stack
+    // and abort the process.
+    let alphabet = shuffled_alphabet(4);
+    let depth = 100_000;
+    for (open, close) in [("(", ")"), ("!", ""), ("[", "]"), ("-", "")] {
+        let site = format!(
+            "sink(__p_get({}0{}));\n",
+            open.repeat(depth),
+            close.repeat(depth)
+        );
+        // The site is left alone; the rest still reduces.
+        let found = recover((program(&alphabet) + &site).as_bytes()).expect("reduced");
+        let first = format!("sink({})", serde_json::to_string(SECRETS[0]).unwrap());
+        assert!(found.source.contains(&first), "{open}");
+    }
+    // Statements: nested blocks, and an `if` chain the interpreter skips
+    // over without running, inside a function small enough to call.
+    let blocks = format!(
+        "function deep(){{{}return 1{}}}\nsink(deep());\n",
+        "{".repeat(1900),
+        "}".repeat(1900)
+    );
+    let ifs = format!(
+        "function chain(){{if(0){}0;return 1}}\nsink(chain());\n",
+        "if(1)".repeat(700)
+    );
+    for tail in [blocks, ifs] {
+        assert!(recover((program(&alphabet) + &tail).as_bytes()).is_some());
+    }
+}
+
+#[test]
+fn distinct_bindings_resolve_in_linear_time() {
+    // One binding per function, each assigned an object: resolving each
+    // use by rescanning every same-named identifier was quadratic.
+    let alphabet = shuffled_alphabet(4);
+    let source = program(&alphabet) + &"function q(){var x;x={}}\n".repeat(20_000);
+    let started = std::time::Instant::now();
+    assert!(recover(source.as_bytes()).is_some());
+    assert_cheap(started);
+}
+
+#[test]
+fn scope_analysis_is_linear_in_the_source() {
+    // Shapes that made each token rescan the rest of its expression or
+    // parameter list: assignment and arrow chains, calls followed by blocks
+    // nested inside each other's arguments, and functions nested in default
+    // parameter values.
+    let alphabet = shuffled_alphabet(4);
+    let depth = 40_000;
+    let shapes = [
+        format!("var c={}1;\n", "a=".repeat(depth * 2)),
+        format!("var d={}1;\n", "x=>".repeat(depth * 2)),
+        format!("{}0{};\n", "f(".repeat(depth), "){}".repeat(depth)),
+        format!(
+            "{}0{};\n",
+            "function(a=".repeat(depth / 8),
+            "){}".repeat(depth / 8)
+        ),
+        format!("var e=1{};\n", "+a=1".repeat(depth * 2)),
+    ];
+    for shape in shapes {
+        let started = std::time::Instant::now();
+        let _ = recover((program(&alphabet) + &shape).as_bytes());
+        assert_cheap(started);
+    }
+}
+
+#[test]
+fn string_work_is_bounded_per_run() {
+    // Every call doubles a string to 16 MiB: each site is one cheap
+    // interpreter step that copies megabytes, until the work budget runs out.
+    let alphabet = shuffled_alphabet(4);
+    let big = format!(
+        "function big(){{var s=\"xxxxxxxxxxxxxxxx\";{}return s.length}}\n",
+        "s=s+s;".repeat(20)
+    );
+    let source = program(&alphabet) + &big + &"sink(big());\n".repeat(2_000);
+    let started = std::time::Instant::now();
+    assert!(recover(source.as_bytes()).is_some());
+    assert_cheap(started);
+}
+
+#[test]
+fn tables_written_at_run_time_are_not_put_back() {
+    // Each line changes `__p_dlr` or `__p_array`, or rebinds the accessor,
+    // so the values read statically are not the ones the program uses.
+    let alphabet = shuffled_alphabet(4);
+    let first = format!("sink({})", serde_json::to_string(SECRETS[0]).unwrap());
+    for mutation in [
+        "++__p_dlr[0];",
+        "__p_dlr[0]--;",
+        "delete __p_dlr[0];",
+        "__p_array[\"reverse\"]();",
+        "__p_array[\"sort\"]?.();",
+        "[__p_dlr[0]] = [5];",
+        "({a: __p_dlr[0]} = {a: 5});",
+        "for (__p_dlr[0] of [5]);",
+        "for (__p_dlr[0] in {a: 1});",
+        "__p_idx = function(p){return 0};",
+        "__p_idx += 1;",
+    ] {
+        let source = program(&alphabet).replace("var split=", &format!("{mutation}\nvar split="));
+        if let Some(found) = recover(source.as_bytes()) {
+            assert!(!found.source.contains(&first), "{mutation}");
+        }
+    }
+    // Reads, subscript writes into other objects, and `in` tests keep it.
+    for read in [
+        "if (__p_dlr[0] in {}) {}",
+        "o[__p_dlr[0]] = 1;",
+        "var w = __p_array[1].length;",
+    ] {
+        let source = program(&alphabet).replace("var split=", &format!("{read}\nvar split="));
+        let found = recover(source.as_bytes()).expect("reduced");
+        assert!(found.source.contains(&first), "{read}");
+    }
+}
+
+#[test]
+fn unary_plus_is_not_folded_into_a_join() {
+    let alphabet = shuffled_alphabet(4);
+    let source = program(&alphabet).replace(
+        "var split=",
+        "var n=+\"1\"+\"2\";var m=(+\"3\"+\"4\");var k=a+\"5\"+\"6\";var split=",
+    );
+    let found = recover(source.as_bytes()).expect("reduced");
+    assert!(found.source.contains(r#"n=+"1"+"2""#), "{}", found.source);
+    assert!(found.source.contains(r#"m=(+"3"+"4")"#));
+    assert!(found.source.contains(r#"k=a+"56""#));
+}

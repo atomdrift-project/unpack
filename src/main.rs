@@ -3,7 +3,7 @@
 //! Runs every method on each input, writes what it recovers, and unpacks
 //! the recovered files in turn up to `--depth` layers. Nothing is executed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -90,6 +90,9 @@ struct Writer {
     written: u64,
     max_bytes: u64,
     seen: BTreeSet<[u8; 32]>,
+    /// Paths written so far, lower-cased: on a case-insensitive file system
+    /// two names differing only in case are one file.
+    paths: HashSet<String>,
     recovered: usize,
 }
 
@@ -121,6 +124,12 @@ impl Writer {
             // A layer that recovers itself (or a sibling's bytes) once is
             // enough; repeating it would loop.
             if !self.seen.insert(digest) {
+                entries.push(json!({
+                    "source": name,
+                    "method": file.method,
+                    "skipped": "duplicate of a file already recovered",
+                    "sha256": hex::encode(digest),
+                }));
                 continue;
             }
             let size = u64::try_from(file.data.len()).unwrap_or(u64::MAX);
@@ -134,7 +143,7 @@ impl Writer {
             }
             let child = format!("{name}!{}", file.name);
             std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-            let path = dir.join(sanitize(&child));
+            let path = self.unique(dir, &sanitize(&child));
             std::fs::write(&path, &file.data)
                 .map_err(|e| format!("writing {}: {e}", path.display()))?;
             self.written = self.written.saturating_add(size);
@@ -151,18 +160,55 @@ impl Writer {
         }
         Ok(())
     }
+
+    /// A path for `file` in `dir` that nothing written this run holds, so
+    /// one recovered file never overwrites another: `stem~N.ext` on a clash.
+    fn unique(&mut self, dir: &Path, file: &str) -> PathBuf {
+        let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+        let mut path = dir.join(file);
+        let mut n = 0u64;
+        while !self.paths.insert(path.to_string_lossy().to_lowercase()) {
+            n += 1;
+            path = dir.join(if ext.is_empty() {
+                format!("{stem}~{n}")
+            } else {
+                format!("{stem}~{n}.{ext}")
+            });
+        }
+        path
+    }
 }
 
-/// A file name for `name` that cannot leave the output directory.
+/// Longest file name written, in bytes: under the common 255-byte limit,
+/// with room for a `~N` suffix. Names nest a layer at a time and carry
+/// sample-chosen member names, so they can grow past it.
+const MAX_FILE_NAME: usize = 200;
+
+/// A file name for `name` that cannot leave the output directory or spoof
+/// terminal output. An overlong name keeps its end, which names the
+/// innermost layer and its extension.
 fn sanitize(name: &str) -> String {
-    name.chars()
+    let flat: String = name
+        .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' | '\0' => '_',
+            '/' | '\\' | ':' => '_',
+            c if c.is_control() => '_',
             c => c,
         })
-        .collect::<String>()
-        .trim_start_matches('.')
-        .to_string()
+        .collect();
+    let start = flat.len().saturating_sub(MAX_FILE_NAME);
+    let start = (start..flat.len())
+        .find(|&i| flat.is_char_boundary(i))
+        .unwrap_or(flat.len());
+    let file = flat
+        .get(start..)
+        .unwrap_or_default()
+        .trim_start_matches('.');
+    if file.is_empty() {
+        "_".to_string()
+    } else {
+        file.to_string()
+    }
 }
 
 fn run(args: &Args) -> Result<ExitCode, String> {
@@ -170,6 +216,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         written: 0,
         max_bytes: args.max_bytes,
         seen: BTreeSet::new(),
+        paths: HashSet::new(),
         recovered: 0,
     };
     for input in &args.files {
@@ -189,7 +236,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
         // The directory exists only when something was written to it.
         if dir.is_dir() {
-            let path = dir.join("manifest.json");
+            let path = writer.unique(&dir, "manifest.json");
             std::fs::write(&path, &text).map_err(|e| format!("writing {}: {e}", path.display()))?;
         }
         if args.json {
@@ -271,5 +318,28 @@ mod tests {
         );
         assert_eq!(sanitize("../../etc/passwd"), "_.._etc_passwd");
         assert!(!sanitize("..\\x").contains('\\'));
+        assert_eq!(sanitize("a\nb\x1b[2J\0"), "a_b_[2J_");
+        assert_eq!(sanitize("..."), "_");
+        let long = format!("{}!x.pyc", "é".repeat(300));
+        let short = sanitize(&long);
+        assert!(short.len() <= MAX_FILE_NAME && short.ends_with("!x.pyc"));
+    }
+
+    #[test]
+    fn clashing_names_get_distinct_paths() {
+        let mut writer = Writer {
+            written: 0,
+            max_bytes: 0,
+            seen: BTreeSet::new(),
+            paths: HashSet::new(),
+            recovered: 0,
+        };
+        let dir = Path::new("out");
+        let paths = ["a!x_y.pyc", "a!x_y.pyc", "A!X_Y.pyc", "manifest"]
+            .map(|name| writer.unique(dir, name));
+        assert_eq!(
+            paths,
+            ["a!x_y.pyc", "a!x_y~1.pyc", "A!X_Y~2.pyc", "manifest"].map(|n| dir.join(n))
+        );
     }
 }

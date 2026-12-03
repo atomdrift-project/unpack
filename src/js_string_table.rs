@@ -1495,18 +1495,22 @@ fn tables(root: Node<'_>, source: &str) -> Vec<Table> {
         }
     }
 }
+/// Whether [`decode`] could accept `source`: its textual gates, in one
+/// linear scan, so a caller can skip parsing a source it would reject.
+pub(crate) fn worth_parsing(source: &str) -> bool {
+    source.len() <= MAX_SOURCE
+        && source.contains("parseInt")
+        && source.contains("push")
+        && source.contains("shift")
+        && producer_text(source)
+}
 /// An additional source view of a JavaScript or TypeScript `source` (at
 /// most 4 MiB, parsed into `tree`) with constant calls through a recognized
 /// checksum-rotated string-table decoder replaced by their strings, when
 /// the rotation is proved.
 #[must_use]
 pub fn decode(source: &str, tree: &Tree) -> Option<String> {
-    if source.len() > MAX_SOURCE
-        || !source.contains("parseInt")
-        || !source.contains("push")
-        || !source.contains("shift")
-        || !producer_text(source)
-    {
+    if !worth_parsing(source) {
         return None;
     }
     // The table producer is the structural gate: everything after it costs

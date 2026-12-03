@@ -479,11 +479,15 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
     let Ok(source) = std::str::from_utf8(data) else {
         return;
     };
-    let javascript = ["parseInt", "Buffer", "data:text/javascript;base64,"];
+    // Each tree reconstructor declines a source lacking all of its markers
+    // (see their `decode`s); parse only when one of them can proceed, since
+    // the parse costs far more than these scans.
+    let has = |marker| source.contains(marker);
+    let wants_tree = has("parseInt") && has("push") && has("shift")
+        || has("Buffer") && has("exec") && source.contains('^')
+        || has("data:text/javascript;base64,") && has("join");
     let mut string_table = None;
-    if javascript.iter().any(|marker| source.contains(marker))
-        && let Some(tree) = script::javascript(source)
-    {
+    if wants_tree && let Some(tree) = script::javascript(source) {
         string_table = javascript_trees(source, &tree, outcome);
     }
     for (index, layer) in js_confuser::layers(source, string_table.as_deref())

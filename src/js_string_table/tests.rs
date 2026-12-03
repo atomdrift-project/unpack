@@ -479,3 +479,53 @@ fn reduces_log_electron_lazy_decoder_excerpt() {
     // The checksum is never rewritten.
     assert!(out.contains("parseInt(_0x14ecfa(0xb4f,0xbe1))"));
 }
+mod probe_tmp {
+    use super::*;
+    fn time(label: &str, s: &str) {
+        let tree = crate::script::javascript(s).unwrap();
+        let t = std::time::Instant::now();
+        let r = decode(s, &tree);
+        eprintln!(
+            "{label}: len={} {:?} some={}",
+            s.len(),
+            t.elapsed(),
+            r.is_some()
+        );
+    }
+    #[test]
+    #[ignore]
+    fn probe() {
+        let entries: Vec<String> = (0..MAX_TABLE - 30).map(|i| format!("'{i}x'")).collect();
+        let huge = LAZY
+            .replace(
+                "const v=['x19'",
+                &format!("const v=[{},'x19'", entries.join(",")),
+            )
+            .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
+        time("huge", &huge);
+        for n in [1000usize, 4000, 16000] {
+            let ws: String = (0..n)
+                .map(|i| format!("function g{i}(){{var w=1;return w}}"))
+                .collect();
+            time(&format!("huge + w bindings {n}"), &format!("{ws}{huge}"));
+        }
+        let reads: String = (0..200).map(|_| "o.a,").collect();
+        for n in [1000usize, 4000] {
+            let fns: String = (0..n)
+                .map(|i| format!("function f{i}(k){{var o={{a:1}};return k({reads}0)}}"))
+                .collect();
+            time(&format!("fn objs reads {n}"), &format!("{LAZY}{fns}"));
+        }
+        for d in [1000usize, 4000] {
+            let open: String = (0..d).map(|_| "function f(){var o={a:1};k(o.a);").collect();
+            let close: String = (0..d).map(|_| "}").collect();
+            time(&format!("deep fns {d}"), &format!("{LAZY}{open}{close}"));
+            let open: String = (0..d * 10).map(|_| "[a,").collect();
+            let close: String = (0..d * 10).map(|_| "]").collect();
+            time(
+                &format!("deep arrays {}", d * 10),
+                &format!("{LAZY}x={open}1{close};"),
+            );
+        }
+    }
+}

@@ -18,6 +18,7 @@ pub struct Image {
 }
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
+/// Most XOR candidates tried, and most Base64 images kept, per file.
 const MAX_CANDIDATES: usize = 32;
 
 /// Whether `data` opens with DOS, COFF and optional headers a loader would
@@ -63,19 +64,23 @@ pub fn base64_pes(data: &[u8]) -> Vec<Image> {
         return Vec::new();
     }
     let is_base64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
-    let starts = memchr::memmem::find_iter(data, b"TV")
-        .filter(|&offset| {
-            !offset
-                .checked_sub(1)
-                .and_then(|before| data.get(before))
-                .is_some_and(is_base64)
-                && data
-                    .get(offset + 2)
-                    .is_some_and(|b| matches!(b, b'o' | b'p' | b'q' | b'r'))
-        })
-        .take(MAX_CANDIDATES);
+    // A run starts after a non-Base64 byte, so runs are disjoint and all of
+    // them together scan and decode each input byte at most once. Capping
+    // candidates instead of results would let decoy runs hide a real image.
+    let starts = memchr::memmem::find_iter(data, b"TV").filter(|&offset| {
+        !offset
+            .checked_sub(1)
+            .and_then(|before| data.get(before))
+            .is_some_and(is_base64)
+            && data
+                .get(offset + 2)
+                .is_some_and(|b| matches!(b, b'o' | b'p' | b'q' | b'r'))
+    });
     let mut out = Vec::new();
     for offset in starts {
+        if out.len() == MAX_CANDIDATES {
+            break;
+        }
         let Some(tail) = data.get(offset..) else {
             continue;
         };
@@ -141,6 +146,9 @@ pub fn xor_pes(data: &[u8]) -> Vec<Image> {
                     && fourth ^ key == 0)
                     .then_some((offset, key))
             });
+    // Each candidate decodes to the end of the input, so overlapping ones
+    // would multiply it: all decodes together stay within the input's size.
+    let mut budget = data.len();
     let mut out = Vec::new();
     for (offset, key) in candidates.take(MAX_CANDIDATES) {
         let Some(source) = data.get(offset..).filter(|s| s.len() <= MAX_OUTPUT) else {
@@ -150,6 +158,10 @@ pub fn xor_pes(data: &[u8]) -> Vec<Image> {
         if !plausible_pe_header(&prefix) {
             continue;
         }
+        let Some(left) = budget.checked_sub(source.len()) else {
+            continue;
+        };
+        budget = left;
         let decoded: Vec<u8> = source.iter().map(|byte| byte ^ key).collect();
         if plausible_pe_header(&decoded) {
             out.push(Image {
@@ -218,5 +230,31 @@ mod tests {
         assert!(xor_pes(&pe()).is_empty(), "a zero key is not an encoding");
         media.truncate(300);
         assert!(xor_pes(&media).is_empty());
+    }
+
+    #[test]
+    fn decoy_base64_runs_cannot_hide_an_image() {
+        // Each decoy opens like a PE in Base64 but decodes to no PE header.
+        let decoy = format!(" TVqA{}", "A".repeat(600));
+        let mut media = decoy.repeat(2 * MAX_CANDIDATES).into_bytes();
+        let offset = media.len() + 1;
+        media.push(b' ');
+        media.extend_from_slice(general_purpose::STANDARD.encode(pe()).as_bytes());
+        assert_eq!(base64_pes(&media), [Image { offset, data: pe() }]);
+    }
+
+    #[test]
+    fn overlapping_xor_images_decode_within_the_input_size() {
+        // Back-to-back images each decode to the end of the input; without a
+        // shared budget that retains about half the input per image.
+        let key = 0x5a;
+        let media: Vec<u8> = pe()
+            .repeat(MAX_CANDIDATES)
+            .iter()
+            .map(|b| b ^ key)
+            .collect();
+        let found = xor_pes(&media);
+        assert_eq!(found[0].offset, 0);
+        assert!(found.iter().map(|image| image.data.len()).sum::<usize>() <= media.len());
     }
 }

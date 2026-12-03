@@ -2,6 +2,9 @@
 //! Base64 transfer encoding. Only ZIP, PE and ELF bodies are kept; at most
 //! 16 parts of a message of at most 10 MiB are read.
 
+use std::sync::LazyLock;
+
+use aho_corasick::AhoCorasick;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 /// What an attachment's body is, by its magic.
@@ -32,13 +35,32 @@ pub fn attachments(data: &[u8]) -> Vec<Attachment> {
     if data.len() > 10 * 1024 * 1024 {
         return Vec::new();
     }
+    // Find both headers, in any case, before validating or copying the input:
+    // this runs on every sample and nearly none is a MIME message.
+    static HEADERS: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["mime-version:", "multipart/"])
+            .ok()
+    });
+    let Some(headers) = HEADERS.as_ref() else {
+        return Vec::new();
+    };
+    let mut found = [false; 2];
+    for header in headers.find_iter(data) {
+        if let Some(slot) = found.get_mut(header.pattern().as_usize()) {
+            *slot = true;
+        }
+        if found == [true; 2] {
+            break;
+        }
+    }
+    if found != [true; 2] {
+        return Vec::new();
+    }
     let Ok(source) = std::str::from_utf8(data) else {
         return Vec::new();
     };
-    let lower = source.to_ascii_lowercase();
-    if !lower.contains("mime-version:") || !lower.contains("multipart/") {
-        return Vec::new();
-    }
     let Some(parts) = static_regex!(
         r"(?im)content-transfer-encoding:[ \t]*base64[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([A-Za-z0-9+/=\r\n]+)"
     ) else {
@@ -92,5 +114,7 @@ mod tests {
         assert_eq!(found[0].data, b"PK\x03\x04 archive bytes");
         assert_eq!(&message[found[0].offset..found[0].offset + 4], &zip[..4]);
         assert!(attachments(message.replace("multipart/", "single/").as_bytes()).is_empty());
+        let shouted = message.replace("MIME-Version", "MIME-VERSION");
+        assert_eq!(attachments(shouted.as_bytes()), found);
     }
 }

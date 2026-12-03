@@ -15,6 +15,8 @@ pub(crate) enum MarshalError {
     UnexpectedShape,
     /// Containers nested past the given depth.
     NestingTooDeep(usize),
+    /// Back-references copied more string bytes than the stream holds.
+    ReferenceBudget,
 }
 
 impl std::fmt::Display for MarshalError {
@@ -24,6 +26,7 @@ impl std::fmt::Display for MarshalError {
             Self::UnsupportedType(code) => write!(f, "unsupported marshal type: {code:#x}"),
             Self::UnexpectedShape => f.write_str("unexpected shape"),
             Self::NestingTooDeep(depth) => write!(f, "nesting deeper than {depth} levels"),
+            Self::ReferenceBudget => f.write_str("back-references copy too many bytes"),
         }
     }
 }
@@ -62,6 +65,9 @@ struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     refs: Vec<Value>,
+    /// String bytes back-references may still copy, so a stream of
+    /// five-byte references to one long string cannot amplify the input.
+    copy_budget: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -70,6 +76,7 @@ impl<'a> Reader<'a> {
             buf,
             pos: 0,
             refs: Vec::new(),
+            copy_budget: buf.len(),
         }
     }
 
@@ -182,13 +189,28 @@ impl<'a> Reader<'a> {
             }
             b'r' => {
                 let idx = self.u32_le()? as usize;
-                self.refs.get(idx).cloned().unwrap_or(Value::None)
+                let value = self.refs.get(idx).cloned().unwrap_or(Value::None);
+                let copied = match &value {
+                    Value::Str(s) => s.len(),
+                    Value::Bytes(b) => b.len(),
+                    _ => 0,
+                };
+                self.copy_budget = self
+                    .copy_budget
+                    .checked_sub(copied)
+                    .ok_or(MarshalError::ReferenceBudget)?;
+                value
             }
             other => return Err(MarshalError::UnsupportedType(other)),
         };
 
+        // Only scalars are kept for back-references. A TOC never refers back
+        // to a container, and storing one would make every flagged level a
+        // deep copy of its subtree, and every reference to it another: a
+        // few bytes of nested references would expand exponentially.
         if let Some(idx) = slot
             && let Some(slot) = self.refs.get_mut(idx)
+            && !matches!(value, Value::Tuple(_) | Value::List(_) | Value::Dict(_))
         {
             *slot = value.clone();
         }
@@ -302,5 +324,59 @@ mod tests {
             parse_pyz_toc(&buf),
             Err(MarshalError::NestingTooDeep(d)) if d == MAX_NESTING_DEPTH
         ));
+    }
+
+    /// Each flagged list holds two references to the one before it; copying
+    /// referenced containers would double the tree per level.
+    #[test]
+    fn container_references_do_not_expand() {
+        let levels = 64u32;
+        let mut buf = vec![b'['];
+        buf.extend_from_slice(&(levels + 1).to_le_bytes());
+        buf.extend_from_slice(&[b'[' | FLAG_REF, 0, 0, 0, 0]);
+        for level in 0..levels {
+            buf.push(b'[' | FLAG_REF);
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            for _ in 0..2 {
+                buf.push(b'r');
+                buf.extend_from_slice(&level.to_le_bytes());
+            }
+        }
+        assert!(parse_pyz_toc(&buf).unwrap().is_empty());
+    }
+
+    /// Five-byte references to one long key may not copy it without bound.
+    #[test]
+    fn string_references_are_budgeted() {
+        let entry = |buf: &mut Vec<u8>, key: &[u8]| {
+            buf.push(b'(');
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.push(b'(');
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            for _ in 0..3 {
+                buf.push(b'i');
+                buf.extend_from_slice(&0i32.to_le_bytes());
+            }
+        };
+        let count = 100u32;
+        let mut buf = vec![b'['];
+        buf.extend_from_slice(&count.to_le_bytes());
+        let mut key = vec![b'u' | FLAG_REF];
+        key.extend_from_slice(&1000u32.to_le_bytes());
+        key.resize(key.len() + 1000, b'k');
+        entry(&mut buf, &key);
+        for _ in 1..count {
+            entry(&mut buf, &[b'r', 0, 0, 0, 0]);
+        }
+        assert!(matches!(
+            parse_pyz_toc(&buf),
+            Err(MarshalError::ReferenceBudget)
+        ));
+        // A few references fit the budget and resolve to the key.
+        buf[1..5].copy_from_slice(&2u32.to_le_bytes());
+        let toc = parse_pyz_toc(&buf).unwrap();
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[1].key, "k".repeat(1000));
     }
 }

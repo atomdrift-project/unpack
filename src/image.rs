@@ -207,22 +207,23 @@ fn thin(data: &[u8], base: usize) -> Option<Vec<Section>> {
         ) else {
             break;
         };
-        let Some(load) = commands.get(at..at + len).filter(|_| len >= 8) else {
+        let Some(end) = at.checked_add(len).filter(|_| len >= 8) else {
             break;
         };
-        at += len;
+        let Some(load) = commands.get(at..end) else {
+            break;
+        };
+        at = end;
         if kind != command {
             continue;
         }
         let executable = le32(load, segment - 12).is_some_and(|prot| prot & 4 != 0);
         let count = le32(load, segment - 8).and_then(|n| usize::try_from(n).ok());
-        for i in 0..count.unwrap_or(0) {
+        let headers = load.get(segment..).unwrap_or_default().chunks_exact(entry);
+        for header in headers.take(count.unwrap_or(0)) {
             if sections.len() == MAX_SECTIONS {
                 return Some(sections);
             }
-            let Some(header) = load.get(segment + i * entry..segment + (i + 1) * entry) else {
-                break;
-            };
             if let Some(section) = macho_section(header, wide, base, executable) {
                 sections.push(section);
             }

@@ -1,4 +1,4 @@
-//! Recover PE members from a code-relative RC4 table envelope as inert data.
+//! Recover a PE from a fragmented, XOR-masked AES-GCM envelope as inert data.
 //! No specimen code or Windows APIs are executed.
 use crate::primitives::{u16_le, u32_le};
 
@@ -81,17 +81,33 @@ pub fn recover(data: &[u8]) -> Option<Member> {
     if data.len() > 512 * 1024 * 1024 {
         return None;
     }
+    /// Most ciphertext bytes assembled per file: one envelope of the
+    /// largest accepted size.
+    const MAX_SIZE: usize = 32 * 1024 * 1024;
+    /// Decoder sites examined per file.
+    const MAX_SITES: usize = 16;
     let image = layout(data)?;
     let overlay = image.sections.iter().map(|s| s.off + s.size).max()?;
     let source = data.get(overlay..)?;
+    // Sections may overlap and decoy sites repeat: the code scanned, sites
+    // examined and ciphertext assembled are bounded per file.
+    let mut scan_budget = data.len();
+    let mut sites = 0;
+    let mut assemble_budget = MAX_SIZE;
     for section in image.sections.iter().filter(|s| s.exec) {
         let code = data.get(section.off..section.off + section.size.min(4 * 1024 * 1024))?;
-        for at in 32..code.len().saturating_sub(24) {
-            if code.get(at..at + 4) != Some(&[0x45, 0x8b, 0x8c, 0x0f])
+        scan_budget = scan_budget.checked_sub(code.len())?;
+        let end = code.len().saturating_sub(24);
+        for at in memchr::memmem::find_iter(code, &[0x45, 0x8b, 0x8c, 0x0f]) {
+            if !(32..end).contains(&at)
                 || code.get(at + 8..at + 12) != Some(&[0x45, 0x8b, 0x9c, 0x0f])
                 || code.get(at + 16..at + 20) != Some(&[0x45, 0x8b, 0x94, 0x0f])
             {
                 continue;
+            }
+            sites += 1;
+            if sites > MAX_SITES {
+                return None;
             }
             let candidate = (|| -> Option<Member> {
                 let before = code.get(at.saturating_sub(96)..at)?;
@@ -135,7 +151,7 @@ pub fn recover(data: &[u8]) -> Option<Member> {
                 let size_code = post.get(key_at + 64..)?;
                 let size_at = size_code.windows(2).position(|v| v == [0x41, 0xb8])?;
                 let size = u32_le(size_code, size_at + 2)? as usize;
-                if !(64..=32 * 1024 * 1024).contains(&size) {
+                if !(64..=MAX_SIZE).contains(&size) {
                     return None;
                 }
                 let [sources, destinations, lengths] = [4, 12, 20]
@@ -154,6 +170,9 @@ pub fn recover(data: &[u8]) -> Option<Member> {
                     fragments.push((dst, src, n, *data.get(masks_off + i)?));
                 }
                 fragments.sort_unstable();
+                // Fragments may reuse overlay bytes, so a small file can
+                // declare a large envelope: charge it before allocating.
+                assemble_budget = assemble_budget.checked_sub(size)?;
                 let mut cipher = vec![0u8; size];
                 let mut end = 0;
                 for (dst, src, n, mask) in fragments {
@@ -211,6 +230,99 @@ mod tests {
         for bytes in [b"".as_slice(), b"MZ", b"not a PE"] {
             assert!(recover(bytes).is_none());
         }
+    }
+    fn put(d: &mut [u8], at: usize, bytes: &[u8]) {
+        d[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    /// A PE32+ with the given (rva, file offset, size, flags) sections.
+    fn pe(len: usize, sections: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+        let mut d = vec![0u8; len];
+        put(&mut d, 0, b"MZ");
+        put(&mut d, 60, &0x40u32.to_le_bytes());
+        put(&mut d, 0x40, b"PE\0\0");
+        put(&mut d, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut d, 0x46, &(sections.len() as u16).to_le_bytes());
+        put(&mut d, 0x54, &0xf0u16.to_le_bytes());
+        put(&mut d, 0x58, &0x20bu16.to_le_bytes());
+        for (i, &(rva, off, size, flags)) in sections.iter().enumerate() {
+            let at = 0x58 + 0xf0 + i * 40;
+            put(&mut d, at + 12, &rva.to_le_bytes());
+            put(&mut d, at + 16, &size.to_le_bytes());
+            put(&mut d, at + 20, &off.to_le_bytes());
+            put(&mut d, at + 36, &flags.to_le_bytes());
+        }
+        d
+    }
+    #[test]
+    fn recovers_a_synthetic_envelope() {
+        use aes_gcm::{
+            Aes256Gcm,
+            aead::{Aead, KeyInit},
+        };
+        let inner = pe(0x200, &[(0x1000, 0, 0x200, 0x4000_0040)]);
+        let key = [0x42u8; 32];
+        let nonce = [7u8; 12];
+        let sealed = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(&nonce.into(), inner.as_slice())
+            .unwrap();
+        let cipher = [&nonce[..], &sealed].concat();
+        let (size, half) = (cipher.len(), cipher.len() / 2);
+        let (xor, masks) = (0x5a, [0x11u8, 0x22]);
+        let mut d = pe(
+            0x600,
+            &[
+                (0x1000, 0x200, 0x200, 0x6000_0020),
+                (0x2000, 0x400, 0x200, 0xc000_0040),
+            ],
+        );
+        let disp = |from: u32, to: u32| to.wrapping_sub(from + 7).to_le_bytes();
+        // lea rcx, [image base]; lea rsi, [masks]; three table loads; the
+        // count compare; the key load; the size.
+        put(&mut d, 0x200, &[0x48, 0x8d, 0x0d]);
+        put(&mut d, 0x203, &disp(0x1000, 0));
+        put(&mut d, 0x207, &[0x48, 0x8d, 0x35]);
+        put(&mut d, 0x20a, &disp(0x1007, 0x2080));
+        for (i, (op, rva)) in [(0x8c, 0x2040u32), (0x9c, 0x2050), (0x94, 0x2060)]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut d, 0x228 + i * 8, &[0x45, 0x8b, op, 0x0f]);
+            put(&mut d, 0x22c + i * 8, &rva.to_le_bytes());
+        }
+        put(&mut d, 0x240, &[0x41, 0x83, 0xfd, 2]);
+        put(&mut d, 0x246, &[0xc6, 0x44, 0x24, 0x30, xor]);
+        put(&mut d, 0x24c, &[0x42, 0x0f, 0xb6, 0x8c, 0x2a]);
+        put(&mut d, 0x251, &0x2000u32.to_le_bytes());
+        put(&mut d, 0x286, &[0x41, 0xb8]);
+        put(&mut d, 0x288, &(size as u32).to_le_bytes());
+        let masked_key: Vec<u8> = key.iter().map(|k| k ^ xor).collect();
+        put(&mut d, 0x400, &masked_key);
+        // The second fragment comes first in the overlay.
+        let sources = [size - half, 0];
+        for (i, v) in [sources, [0, half], [half, size - half]].iter().enumerate() {
+            put(&mut d, 0x440 + i * 16, &(v[0] as u32).to_le_bytes());
+            put(&mut d, 0x444 + i * 16, &(v[1] as u32).to_le_bytes());
+        }
+        put(&mut d, 0x480, &masks);
+        let fragment = |range: std::ops::Range<usize>, mask: u8| {
+            cipher[range].iter().map(|b| b ^ mask).collect::<Vec<u8>>()
+        };
+        d.extend(fragment(half..size, masks[1]));
+        d.extend(fragment(0..half, masks[0]));
+        let chain = recover_chain(&d);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].1, "fragment-gcm");
+        assert_eq!(
+            chain[0].0,
+            Member {
+                offset: 0x600,
+                data: inner
+            }
+        );
+        let mut damaged = d.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(recover(&damaged).is_none());
     }
     #[test]
     #[ignore = "needs a private sample: set CLEAVE_FRAGMENT_GCM_FIXTURE"]

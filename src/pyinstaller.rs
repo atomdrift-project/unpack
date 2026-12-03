@@ -182,17 +182,9 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
         .ok_or(Error::Malformed("TOC out of bounds"))?;
 
     let mut cursor = 0usize;
-    // Running total of inflated bytes across all entries, so an archive of
+    // Running total of bytes output across all entries, so an archive of
     // many mid-size bombs cannot fan past MAX_INFLATED_TOTAL in aggregate.
     let mut total_inflated = 0usize;
-    let mut inflate = |raw: &[u8], flag: u8| -> Result<Vec<u8>, Error> {
-        let body = decompress_to_vec(raw, flag)?;
-        total_inflated = total_inflated.saturating_add(body.len());
-        if total_inflated > MAX_INFLATED_TOTAL {
-            return Err(Error::Malformed("inflated archive exceeds total size cap"));
-        }
-        Ok(body)
-    };
     while cursor < toc.len() {
         let Some(entry) = parse_toc_entry(toc, cursor) else {
             break;
@@ -242,7 +234,7 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             b's' => {
                 // Python source entry point — wrap as .pyc with placeholder magic
                 // for now; we may patch the magic at the end.
-                let body = inflate(raw, entry.compressed_flag)?;
+                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 let pyc = build_pyc(pyc_magic.as_ref(), cookie.py_version, &body);
                 stats.entry_points.push(safe_name.clone());
                 stats.provenance.entry_points.push(safe_name.clone());
@@ -259,7 +251,7 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             b'x' => {
                 // Splash screen resource — usually a PNG.
                 stats.provenance.has_splash = true;
-                let body = inflate(raw, entry.compressed_flag)?;
+                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 stats.entries.push(MemoryEntry {
                     name: safe_name,
                     kind: EntryKind::Splash,
@@ -267,7 +259,7 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
                 });
             }
             b'M' | b'm' => {
-                let body = inflate(raw, entry.compressed_flag)?;
+                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 let (pyc, needs_patch) = if body.get(2..4) == Some(b"\r\n") {
                     // Pre-PyInstaller 5.3 format: header is intact.
                     if pyc_magic.is_none()
@@ -295,12 +287,12 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             }
             b'z' | b'Z' => {
                 // Defer; the raw PYZ blob itself is internal — we yield only its inner files.
-                let body = inflate(raw, entry.compressed_flag)?;
+                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 pyz_blobs.push(body);
             }
             _ => {
                 // Generic data / native library — stream-decompress to a Vec.
-                let body = inflate(raw, entry.compressed_flag)?;
+                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 stats.entries.push(MemoryEntry {
                     name: safe_name,
                     kind: EntryKind::Binary,
@@ -540,29 +532,26 @@ fn walk_pyz_into(
             });
             continue;
         }
-        match decompress_to_vec(blob, 1) {
-            Ok(decoded) => {
-                // Same aggregate bound as the top-level pass: a PYZ with many
-                // mid-size members must not fan past the total cap.
-                *total_inflated = total_inflated.saturating_add(decoded.len());
-                if *total_inflated > MAX_INFLATED_TOTAL {
-                    return;
-                }
-                out.push(MemoryEntry {
-                    name: rel,
-                    kind: EntryKind::PyzMember,
-                    data: build_pyc(Some(&inner_pyc_magic), py_version, &decoded),
-                });
-            }
-            Err(_) => {
-                // Encrypted or corrupt — emit the raw blob as a Binary entry.
-                out.push(MemoryEntry {
+        // Same aggregate bound as the top-level pass: many members, each
+        // naming the same span, must not fan past the total cap.
+        let entry = match inflate(blob, 1, total_inflated) {
+            Ok(decoded) => MemoryEntry {
+                name: rel,
+                kind: EntryKind::PyzMember,
+                data: build_pyc(Some(&inner_pyc_magic), py_version, &decoded),
+            },
+            // Encrypted or corrupt: emit the raw blob, charged like any output.
+            Err(Error::Io(_)) => match inflate(blob, 0, total_inflated) {
+                Ok(raw) => MemoryEntry {
                     name: format!("{rel}.encrypted"),
                     kind: EntryKind::Binary,
-                    data: blob.to_vec(),
-                });
-            }
-        }
+                    data: raw,
+                },
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        out.push(entry);
     }
 }
 
@@ -607,18 +596,31 @@ const MAX_INFLATED_ENTRY: u64 = 1024 * 1024 * 1024;
 /// in-memory file limit, so only inflated content can push past it.
 const MAX_INFLATED_TOTAL: usize = 2 * 1024 * 1024 * 1024;
 
-fn decompress_to_vec(src: &[u8], compressed_flag: u8) -> Result<Vec<u8>, Error> {
-    decompress_to_vec_with_cap(src, compressed_flag, MAX_INFLATED_ENTRY)
+/// One entry's bytes, capped by both the per-entry limit and what the
+/// archive's total cap has left, and charged to `total`. Capping before
+/// inflating keeps peak memory within the total, not one entry past it.
+fn inflate(src: &[u8], compressed_flag: u8, total: &mut usize) -> Result<Vec<u8>, Error> {
+    let room = MAX_INFLATED_TOTAL.saturating_sub(*total);
+    let cap = u64::try_from(room).map_or(MAX_INFLATED_ENTRY, |room| room.min(MAX_INFLATED_ENTRY));
+    let body = decompress_to_vec_with_cap(src, compressed_flag, cap)?;
+    *total = total.saturating_add(body.len());
+    Ok(body)
 }
 
 fn decompress_to_vec_with_cap(src: &[u8], compressed_flag: u8, cap: u64) -> Result<Vec<u8>, Error> {
     if compressed_flag != 1 {
+        // Stored entries may overlap, so each copy counts against the cap.
+        if src.len() as u64 > cap {
+            return Err(Error::Malformed("inflated entry exceeds size cap"));
+        }
         return Ok(src.to_vec());
     }
     let mut decoder = ZlibDecoder::new(src);
-    // Reserve modestly: `src.len() * 2` on a large input is itself a giant
-    // upfront reservation, and growth amortizes fine at these sizes.
-    let mut out = Vec::with_capacity(src.len().saturating_mul(2).min(8 * 1024 * 1024));
+    // Grow with the output. A reservation sized from the input stays
+    // allocated when a large span inflates to a few bytes, and every TOC
+    // entry may name the same span: thousands of tiny entries would each
+    // hold megabytes that the size caps, which count bytes output, never see.
+    let mut out = Vec::new();
     // Take one byte past the cap so a stream that lands exactly on it is
     // still accepted while anything larger is refused.
     let mut limited = std::io::Read::take(&mut decoder, cap + 1);
@@ -712,5 +714,66 @@ mod tests {
             err,
             Error::Malformed("inflated entry exceeds size cap")
         ));
+    }
+
+    /// A large span that inflates to a few bytes must not leave a large
+    /// allocation behind, since every entry may name the same span.
+    #[test]
+    fn small_output_holds_a_small_allocation() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"tiny").unwrap();
+        let mut span = enc.finish().unwrap();
+        span.resize(4 * 1024 * 1024, 0);
+        let out = decompress_to_vec_with_cap(&span, 1, MAX_INFLATED_ENTRY).unwrap();
+        assert_eq!(out, b"tiny");
+        assert!(out.capacity() < 64 * 1024, "capacity {}", out.capacity());
+    }
+
+    #[test]
+    fn output_is_charged_against_the_total_cap() {
+        let mut total = MAX_INFLATED_TOTAL - 4;
+        assert_eq!(inflate(b"abcd", 0, &mut total).unwrap(), b"abcd");
+        assert_eq!(total, MAX_INFLATED_TOTAL);
+        assert!(inflate(b"e", 0, &mut total).is_err());
+    }
+
+    /// PYZ members that all name one corrupt span used to be copied out raw
+    /// without being charged, so a small TOC could fan one large span out
+    /// into unbounded memory.
+    #[test]
+    fn raw_pyz_members_count_toward_the_total_cap() {
+        let blob = b"not zlib!";
+        let mut pyz = b"PYZ\0\x42\x0d\x0d\x0a".to_vec();
+        let toc_pos = 12 + blob.len();
+        pyz.extend_from_slice(&(toc_pos as u32).to_be_bytes());
+        pyz.extend_from_slice(blob);
+        pyz.push(b'[');
+        pyz.extend_from_slice(&3u32.to_le_bytes());
+        for key in [b'a', b'b', b'c'] {
+            pyz.push(b'(');
+            pyz.extend_from_slice(&2u32.to_le_bytes());
+            pyz.extend_from_slice(&[b'z', 1, key, b'(']);
+            pyz.extend_from_slice(&3u32.to_le_bytes());
+            for n in [0, 12, blob.len() as i32] {
+                pyz.push(b'i');
+                pyz.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        let mut magic = None;
+        let mut out = Vec::new();
+        let mut total = 0;
+        walk_pyz_into(&pyz, "p", &mut magic, (3, 11), &mut out, &mut total);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].name, "p/a.pyc.encrypted");
+        assert_eq!(out[0].data, blob);
+
+        out.clear();
+        total = MAX_INFLATED_TOTAL - blob.len();
+        walk_pyz_into(&pyz, "p", &mut magic, (3, 11), &mut out, &mut total);
+        assert_eq!(out.len(), 1);
+        assert_eq!(total, MAX_INFLATED_TOTAL);
     }
 }

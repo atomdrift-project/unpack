@@ -15,8 +15,9 @@
 //! arithmetic, comparisons, `if`/`return`, object and array literals, and
 //! nothing else: no loops, no globals, no I/O. A function it cannot evaluate
 //! keeps its call. Nothing is executed and every step is bounded.
-use super::lex::{Kind, Lexed, lex};
+use super::lex::{Kind, Lexed, ends_operand, lex};
 use super::{Alphabet, MAX_ALPHABETS, alphabet, base91};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -32,6 +33,16 @@ const SITE_FUEL: usize = 200_000;
 const TOTAL_FUEL: usize = 200_000_000;
 /// Nested interpreted calls.
 const MAX_CALL_DEPTH: usize = 12;
+/// Expressions and statements nested inside one another, across calls.
+/// Generated accessors nest a few levels; a hostile input nests until the
+/// stack overflows, which aborts the process.
+const MAX_NESTING: usize = 128;
+/// Bytes of string and array work per run: every operation that reads a
+/// whole string or array charges its length, so one cheap step cannot copy
+/// megabytes over and over.
+const MAX_WORK: usize = 256 << 20;
+/// Longest string converted to a number; any longer one is not evaluated.
+const MAX_NUMERIC_TEXT: usize = 1024;
 /// Calls a function may fail before it is no longer tried.
 const MAX_FAILURES: u32 = 24;
 const MAX_TABLE: usize = 1 << 20;
@@ -81,7 +92,7 @@ enum Callee {
 struct Object {
     array: bool,
     items: Vec<Value>,
-    props: Vec<(Rc<str>, Value)>,
+    props: HashMap<Rc<str>, Value>,
 }
 
 impl Object {
@@ -89,7 +100,7 @@ impl Object {
         Self {
             array: true,
             items,
-            props: Vec::new(),
+            props: HashMap::new(),
         }
     }
 
@@ -102,16 +113,13 @@ impl Object {
         if self.array && key == "length" {
             return Value::Num(usize_f64(self.items.len()));
         }
-        self.props
-            .iter()
-            .find(|(k, _)| &**k == key)
-            .map_or(Value::Undefined, |(_, v)| v.clone())
+        self.props.get(key).cloned().unwrap_or(Value::Undefined)
     }
 
     fn has(&self, key: &str) -> bool {
         array_index(key).is_some_and(|i| i < self.items.len())
             || (self.array && key == "length")
-            || self.props.iter().any(|(k, _)| &**k == key)
+            || self.props.contains_key(key)
     }
 
     fn set(&mut self, key: &str, value: Value) -> Option<()> {
@@ -130,13 +138,13 @@ impl Object {
             // on the slots the interpreter reads.
             return Some(());
         }
-        if let Some(slot) = self.props.iter_mut().find(|(k, _)| &**k == key) {
-            slot.1 = value;
+        if let Some(slot) = self.props.get_mut(key) {
+            *slot = value;
         } else {
             if self.props.len() >= MAX_OBJECT {
                 return None;
             }
-            self.props.push((key.into(), value));
+            self.props.insert(key.into(), value);
         }
         Some(())
     }
@@ -185,21 +193,110 @@ fn to_u32(n: f64) -> u32 {
     to_i32(n).cast_unsigned()
 }
 
-/// JavaScript `Number::toString` for the values these outputs use.
+/// JavaScript `Number::toString`. A value that reads differently here than
+/// at run time would put the wrong string back, so this follows ECMA-262
+/// exactly: Rust supplies the shortest round-trip digits, laid out here by
+/// JavaScript's rules for the decimal exponent.
 fn number_text(n: f64) -> String {
     if n.is_nan() {
-        "NaN".into()
-    } else if n.is_infinite() {
-        if n > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else if n.fract() == 0.0 && n.abs() < 1e21 {
-        if n == 0.0 {
-            "0".into()
-        } else {
-            format!("{n:.0}")
-        }
-    } else {
-        format!("{n}")
+        return "NaN".into();
     }
+    if n == 0.0 {
+        return "0".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let sign = if n < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", n.abs());
+    let layout = || {
+        let (mantissa, exponent) = scientific.split_once('e')?;
+        let exponent: i32 = exponent.parse().ok()?;
+        let digits = mantissa.replace('.', "");
+        // Digits before the decimal point: ECMA-262's `n`.
+        let point = exponent + 1;
+        Some(match usize::try_from(point) {
+            Ok(p) if p <= 21 && digits.len() <= p => {
+                format!("{digits}{}", "0".repeat(p - digits.len()))
+            }
+            Ok(p) if (1..=21).contains(&p) => {
+                let (whole, fraction) = digits.split_at_checked(p)?;
+                format!("{whole}.{fraction}")
+            }
+            _ if (-5..=0).contains(&point) => {
+                let zeros = usize::try_from(-point).ok()?;
+                format!("0.{}{digits}", "0".repeat(zeros))
+            }
+            _ => {
+                let (first, rest) = digits.split_at_checked(1)?;
+                let dot = if rest.is_empty() { "" } else { "." };
+                let plus = if exponent < 0 { "" } else { "+" };
+                format!("{first}{dot}{rest}e{plus}{exponent}")
+            }
+        })
+    };
+    match layout() {
+        Some(body) => format!("{sign}{body}"),
+        None => format!("{n}"),
+    }
+}
+
+/// JavaScript `Number(string)`, or `None` where matching it exactly would
+/// cost more than it is worth: an overlong string, or a radix literal past
+/// 2^53 that JavaScript rounds differently than repeated `f64` steps would.
+fn string_number(text: &str) -> Option<f64> {
+    if text.len() > MAX_NUMERIC_TEXT {
+        return None;
+    }
+    // ECMA-262 white space and line terminators: Unicode `White_Space`
+    // without U+0085, plus the byte-order mark.
+    let text = text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        let Some(digits) = text
+            .get(..2)
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| text.get(2..))
+        else {
+            continue;
+        };
+        if digits.is_empty() {
+            return Some(f64::NAN);
+        }
+        let mut value = 0.0;
+        for c in digits.chars() {
+            let Some(digit) = c.to_digit(radix) else {
+                return Some(f64::NAN);
+            };
+            value = value * f64::from(radix) + f64::from(digit);
+            if value >= 9_007_199_254_740_992.0 {
+                return None;
+            }
+        }
+        return Some(value);
+    }
+    let (sign, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if unsigned == "Infinity" {
+        return Some(sign * f64::INFINITY);
+    }
+    // Rust's float grammar also takes `inf`, `nan` and a second sign, which
+    // JavaScript reads as NaN; numeric separators are literal-only.
+    let decimal = unsigned
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+        && unsigned
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+    if !decimal {
+        return Some(f64::NAN);
+    }
+    Some(unsigned.parse::<f64>().map_or(f64::NAN, |n| sign * n))
 }
 
 /// A JavaScript numeric literal's value.
@@ -249,27 +346,29 @@ impl Value {
             Self::Null => 0.0,
             Self::Bool(b) => f64::from(u8::from(*b)),
             Self::Num(n) => *n,
-            Self::Str(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    0.0
-                } else {
-                    parse_number(t).unwrap_or(f64::NAN)
-                }
-            }
+            Self::Str(s) => string_number(s)?,
             Self::Obj(_) | Self::Func(_) | Self::Opaque => return None,
         })
     }
 
-    fn text(&self) -> Option<String> {
+    /// `ToString`, borrowing a string value rather than copying it.
+    fn text(&self) -> Option<Cow<'_, str>> {
         Some(match self {
             Self::Undefined => "undefined".into(),
             Self::Null => "null".into(),
-            Self::Bool(b) => b.to_string(),
-            Self::Num(n) => number_text(*n),
-            Self::Str(s) => s.to_string(),
+            Self::Bool(b) => b.to_string().into(),
+            Self::Num(n) => number_text(*n).into(),
+            Self::Str(s) => Cow::Borrowed(s),
             Self::Obj(_) | Self::Func(_) | Self::Opaque => return None,
         })
+    }
+
+    /// The bytes an operation reading this value in full touches.
+    fn str_len(&self) -> usize {
+        match self {
+            Self::Str(s) => s.len(),
+            _ => 0,
+        }
     }
 
     fn type_name(&self) -> Option<&'static str> {
@@ -358,10 +457,16 @@ struct Program<'a> {
     parent: Vec<u32>,
     scope_at: Vec<u32>,
     declared: HashSet<Binding<'a>>,
-    /// Identifier tokens by name, property names excluded.
-    occurrences: HashMap<&'a str, Vec<u32>>,
+    /// The scope each identifier token's name resolves to.
+    binding_scope: Vec<u32>,
+    /// Identifier tokens by the binding they name, property names excluded.
+    occurrences: HashMap<Binding<'a>, Vec<u32>>,
     /// Tokens that name a variable in a `var`/`let`/`const` list.
     declaration_tokens: HashSet<usize>,
+    /// Tokens inside a destructuring assignment target, which writes them.
+    in_pattern: Vec<bool>,
+    /// See [`expression_stops`].
+    stops: Vec<u32>,
     /// The function whose body scope each scope is.
     scope_function: HashMap<u32, usize>,
     functions: HashMap<Binding<'a>, usize>,
@@ -418,13 +523,17 @@ pub(super) fn reduce(source: &str) -> Option<Reduction> {
 impl<'a> Program<'a> {
     fn new(lexed: Lexed<'a>) -> Option<Self> {
         let n = lexed.tokens.len();
+        let stops = expression_stops(&lexed);
         let mut program = Self {
             lexed,
             parent: vec![0],
             scope_at: vec![0; n],
             declared: HashSet::new(),
+            binding_scope: Vec::new(),
             occurrences: HashMap::new(),
             declaration_tokens: HashSet::new(),
+            in_pattern: Vec::new(),
+            stops,
             scope_function: HashMap::new(),
             functions: HashMap::new(),
             defs: Vec::new(),
@@ -437,8 +546,27 @@ impl<'a> Program<'a> {
             alphabets: Vec::new(),
         };
         program.build_scopes()?;
-        program.index_names();
-        program.declare();
+        program.in_pattern = destructuring_targets(&program.lexed);
+        let expressions = program.declare();
+        program.bind_names();
+        let mut tried = HashSet::new();
+        let mut assigned = HashSet::new();
+        for (function, def) in expressions {
+            if let Some(binding) = program.bind_expression(function, def, &mut tried) {
+                assigned.insert(binding);
+            }
+        }
+        // A function rebound at run time computes something else after:
+        // evaluating its first body would put back the wrong value.
+        let rebound: Vec<Binding<'a>> = program
+            .functions
+            .keys()
+            .copied()
+            .filter(|&b| program.rebound(b, usize::from(assigned.contains(&b))))
+            .collect();
+        for binding in rebound {
+            program.functions.remove(&binding);
+        }
         Some(program)
     }
 
@@ -446,16 +574,19 @@ impl<'a> Program<'a> {
         self.lexed.text(i)
     }
 
-    /// The parameter tokens in the group `(open, close)`, and whether the
-    /// last is a rest parameter.
-    fn params(&self, open: usize, close: usize) -> (Vec<usize>, bool) {
+    /// The parameter tokens in the group `(open, close)`, whether the last
+    /// is a rest parameter, and whether any is a destructuring pattern. Only
+    /// the top level is read, so nested groups cost nothing.
+    fn params(&self, open: usize, close: usize) -> (Vec<usize>, bool, bool) {
         let mut out = Vec::new();
-        let mut rest = false;
+        let (mut rest, mut patterned) = (false, false);
         let mut i = open + 1;
         while i < close {
             if let Some(p) = self.lexed.partner(i)
                 && p > i
             {
+                patterned |=
+                    (self.lexed.is(i, "[") || self.lexed.is(i, "{")) && !self.lexed.is(i - 1, "=");
                 i = p + 1;
                 continue;
             }
@@ -467,20 +598,32 @@ impl<'a> Program<'a> {
             }
             i += 1;
         }
-        (out, rest)
+        (out, rest, patterned)
     }
 
     /// Every name a parameter list or destructuring pattern `(open, close)`
     /// binds, nested patterns included: an identifier that starts an element
     /// (after `(`, `[`, `{`, `,`, `...` or a `key:`) and is not itself a key.
     fn pattern_names(&self, open: usize, close: usize) -> Vec<usize> {
+        let starts_element = |i: usize| {
+            ["(", "[", "{", ",", "...", ":"]
+                .iter()
+                .any(|p| self.lexed.is(i - 1, p))
+        };
         let mut out = Vec::new();
         let mut i = open + 1;
         while i < close {
+            // Descend only into nested patterns. Any other group (a call, a
+            // function body) is skipped whole, so a group nested in many
+            // patterns is still read once, not once per enclosing level.
+            if let Some(p) = self.lexed.partner(i).filter(|&p| p > i)
+                && (self.lexed.is(i, "(") || !starts_element(i))
+            {
+                i = p + 1;
+                continue;
+            }
             if self.lexed.kind(i) == Some(Kind::Ident) {
-                let starts = ["(", "[", "{", ",", "...", ":"]
-                    .iter()
-                    .any(|p| self.lexed.is(i - 1, p));
+                let starts = starts_element(i);
                 let ends = [",", "]", "}", ")", "="]
                     .iter()
                     .any(|p| self.lexed.is(i + 1, p));
@@ -579,24 +722,15 @@ impl<'a> Program<'a> {
 
     /// The end of the expression starting at `i`: the first `,` or `;` at
     /// its own depth, or the bracket that closes around it.
-    fn expression_end(&self, mut i: usize, limit: usize) -> usize {
-        while i < limit {
-            if let Some(p) = self.lexed.partner(i) {
-                if p < i {
-                    return i;
-                }
-                i = p + 1;
-                continue;
-            }
-            if self.lexed.is(i, ",") || self.lexed.is(i, ";") {
-                return i;
-            }
-            i += 1;
-        }
-        limit
+    fn expression_end(&self, i: usize, limit: usize) -> usize {
+        self.stops
+            .get(i)
+            .map_or(limit, |&stop| (stop as usize).min(limit))
     }
 
-    fn declare(&mut self) {
+    /// Record every declaration; returns the function expressions, bound
+    /// once names resolve.
+    fn declare(&mut self) -> Vec<(usize, usize)> {
         let n = self.lexed.tokens.len();
         let mut expressions = Vec::new();
         let mut i = 0;
@@ -622,11 +756,7 @@ impl<'a> Program<'a> {
                         && self.lexed.is(close + 1, "{")
                         && let Some(end) = self.lexed.partner(close + 1)
                     {
-                        let (params, rest) = self.params(open, close);
-                        let patterned = (open + 1..close).any(|t| {
-                            (self.lexed.is(t, "[") || self.lexed.is(t, "{"))
-                                && !self.lexed.is(t - 1, "=")
-                        });
+                        let (params, rest, patterned) = self.params(open, close);
                         let def = self.defs.len();
                         let body_scope = self.scope_at.get(close + 1).copied().unwrap_or(0);
                         self.defs.push(Function {
@@ -690,9 +820,7 @@ impl<'a> Program<'a> {
             }
             i += 1;
         }
-        for (function, def) in expressions {
-            self.bind_expression(function, def);
-        }
+        expressions
     }
 
     /// Whether the `function` keyword at `i` starts an expression rather
@@ -710,13 +838,20 @@ impl<'a> Program<'a> {
 
     /// `NAME = function(...){...}`, or `NAME = wrap(function(...){...}, n)`
     /// where `wrap` sets the function's length and returns it.
-    fn bind_expression(&mut self, function: usize, def: usize) {
+    /// `tried` holds the bindings already considered, so a name assigned
+    /// many function expressions is checked once, not once per expression.
+    fn bind_expression(
+        &mut self,
+        function: usize,
+        def: usize,
+        tried: &mut HashSet<Binding<'a>>,
+    ) -> Option<Binding<'a>> {
         let mut at = function;
         if at >= 4
             && self.lexed.is(at - 1, "(")
             && self.lexed.kind(at - 2) == Some(Kind::Ident)
             && self.lexed.is(at - 3, "=")
-            && self.returns_first_parameter(self.resolve(self.word(at - 2), at - 2))
+            && self.returns_first_parameter(self.binding(at - 2))
         {
             at -= 2;
         }
@@ -724,13 +859,18 @@ impl<'a> Program<'a> {
             let name_at = at - 2;
             if name_at > 0 && (self.lexed.is(name_at - 1, ".") || self.lexed.is(name_at - 1, "?."))
             {
-                return;
+                return None;
             }
-            let binding = self.resolve(self.word(name_at), name_at);
-            if !self.functions.contains_key(&binding) && self.single_assignment(binding) {
+            let binding = self.binding(name_at);
+            if !self.functions.contains_key(&binding)
+                && tried.insert(binding)
+                && self.single_assignment(binding)
+            {
                 self.functions.insert(binding, def);
+                return Some(binding);
             }
         }
+        None
     }
 
     /// A helper ending in `return <its first parameter>`.
@@ -750,32 +890,89 @@ impl<'a> Program<'a> {
             && self.word(last - 1) == self.word(first)
     }
 
-    fn resolve(&self, name: &'a str, at: usize) -> Binding<'a> {
-        let mut scope = self.scope_at.get(at).copied().unwrap_or(0);
-        for _ in 0..MAX_SCOPE_DEPTH {
-            if self.declared.contains(&(scope, name)) || scope == 0 {
-                return (scope, name);
-            }
-            scope = self.parent.get(scope as usize).copied().unwrap_or(0);
-        }
-        (0, name)
+    /// The binding the identifier token at `at` names.
+    fn binding(&self, at: usize) -> Binding<'a> {
+        (
+            self.binding_scope.get(at).copied().unwrap_or(0),
+            self.word(at),
+        )
     }
 
-    fn index_names(&mut self) {
-        let lx = &self.lexed;
-        for i in 0..lx.tokens.len() {
-            if lx.kind(i) != Some(Kind::Ident) {
+    /// Resolve every identifier once. The tokens are walked in order with,
+    /// for each name, the stack of entered scopes that declare it, so the
+    /// pass is linear however deeply scopes nest or often names repeat.
+    fn bind_names(&mut self) {
+        let scopes = self.parent.len();
+        let mut declares: Vec<Vec<&'a str>> = vec![Vec::new(); scopes];
+        for &(scope, name) in &self.declared {
+            if scope != 0
+                && let Some(names) = declares.get_mut(scope as usize)
+            {
+                names.push(name);
+            }
+        }
+        let n = self.lexed.tokens.len();
+        self.binding_scope = vec![0; n];
+        let mut active: HashMap<&'a str, Vec<u32>> = HashMap::new();
+        // The entered scopes, outermost first; the root is implicit.
+        let mut chain: Vec<u32> = Vec::new();
+        let mut entered = vec![false; scopes];
+        let mut path = Vec::new();
+        for i in 0..n {
+            let target = self.scope_at.get(i).copied().unwrap_or(0);
+            if target != chain.last().copied().unwrap_or(0) {
+                // Climb to the deepest scope already entered, leave every
+                // scope below it, then enter the path down to the target.
+                path.clear();
+                let mut scope = target;
+                while scope != 0 && !entered.get(scope as usize).copied().unwrap_or(true) {
+                    path.push(scope);
+                    scope = self.parent.get(scope as usize).copied().unwrap_or(0);
+                }
+                while let Some(&top) = chain.last()
+                    && top != scope
+                {
+                    chain.pop();
+                    if let Some(flag) = entered.get_mut(top as usize) {
+                        *flag = false;
+                    }
+                    for name in declares.get(top as usize).into_iter().flatten() {
+                        if let Some(stack) = active.get_mut(name) {
+                            stack.pop();
+                        }
+                    }
+                }
+                for &scope in path.iter().rev() {
+                    chain.push(scope);
+                    if let Some(flag) = entered.get_mut(scope as usize) {
+                        *flag = true;
+                    }
+                    for &name in declares.get(scope as usize).into_iter().flatten() {
+                        active.entry(name).or_default().push(scope);
+                    }
+                }
+            }
+            if self.lexed.kind(i) != Some(Kind::Ident) {
                 continue;
             }
-            if i > 0 && (lx.is(i - 1, ".") || lx.is(i - 1, "?.")) {
-                continue;
+            let name = self.word(i);
+            let scope = active
+                .get(name)
+                .and_then(|s| s.last())
+                .copied()
+                .unwrap_or(0);
+            if let Some(slot) = self.binding_scope.get_mut(i) {
+                *slot = scope;
             }
+            let lx = &self.lexed;
+            let member = i > 0 && (lx.is(i - 1, ".") || lx.is(i - 1, "?."));
             // An object literal key: `{name: v}` or `, name: v`.
-            if lx.is(i + 1, ":") && i > 0 && (lx.is(i - 1, "{") || lx.is(i - 1, ",")) {
-                continue;
-            }
-            if let Ok(at) = u32::try_from(i) {
-                self.occurrences.entry(lx.text(i)).or_default().push(at);
+            let key = lx.is(i + 1, ":") && i > 0 && (lx.is(i - 1, "{") || lx.is(i - 1, ","));
+            if !member
+                && !key
+                && let Ok(at) = u32::try_from(i)
+            {
+                self.occurrences.entry((scope, name)).or_default().push(at);
             }
         }
     }
@@ -783,11 +980,10 @@ impl<'a> Program<'a> {
     /// Identifier tokens that refer to `binding`, declarations included.
     fn uses(&self, binding: Binding<'a>) -> impl Iterator<Item = usize> + '_ {
         self.occurrences
-            .get(binding.1)
+            .get(&binding)
             .into_iter()
             .flatten()
             .map(|&i| i as usize)
-            .filter(move |&i| self.resolve(binding.1, i) == binding)
     }
 
     /// Whether every use of `binding` other than its assignments and
@@ -805,16 +1001,74 @@ impl<'a> Program<'a> {
             if self.declaration_tokens.contains(&u) {
                 continue;
             }
-            let indexed = self.lexed.is(u + 1, "[")
-                && self
-                    .lexed
-                    .partner(u + 1)
-                    .is_some_and(|close| writable || !self.writes_at(close + 1));
+            let indexed = if writable {
+                self.lexed.is(u + 1, "[") && self.lexed.partner(u + 1).is_some()
+            } else {
+                self.read_only_index(u)
+            };
             if !indexed {
                 return false;
             }
         }
         assignments == 1
+    }
+
+    /// Whether the identifier at `u` is indexed (`u[...]`) in a way that
+    /// cannot change the array: not assigned, updated, deleted, destructured
+    /// into, looped into, or called as a method, which for an array can be
+    /// `reverse`, `sort` or `push`.
+    fn read_only_index(&self, u: usize) -> bool {
+        let lx = &self.lexed;
+        let Some(close) = lx.is(u + 1, "[").then(|| lx.partner(u + 1)).flatten() else {
+            return false;
+        };
+        let after = close + 1;
+        let called = lx.is(after, "(")
+            || (lx.is(after, "?.") && lx.is(after + 1, "("))
+            || lx.text(after).starts_with('`');
+        !(self.writes_at(after)
+            || called
+            || self.updated_before(u)
+            || u.checked_sub(1).is_some_and(|b| lx.is_word(b, "delete"))
+            || self.in_pattern.get(u).copied().unwrap_or(true)
+            || self.loop_target(u, after))
+    }
+
+    /// A prefix `++` or `--` on the expression starting at `u`.
+    fn updated_before(&self, u: usize) -> bool {
+        u.checked_sub(1)
+            .is_some_and(|b| self.lexed.is(b, "++") || self.lexed.is(b, "--"))
+    }
+
+    /// The target of `for (… of …)` or `for (… in …)`, which the loop
+    /// assigns: the expression starting at `u` and ending before `after`.
+    fn loop_target(&self, u: usize, after: usize) -> bool {
+        let lx = &self.lexed;
+        let head = u.checked_sub(1).is_some_and(|b| lx.is(b, "("))
+            && u.checked_sub(2).is_some_and(|b| {
+                lx.is_word(b, "for")
+                    || (lx.is_word(b, "await")
+                        && b.checked_sub(1).is_some_and(|c| lx.is_word(c, "for")))
+            });
+        lx.is_word(after, "of") || (head && lx.is_word(after, "in"))
+    }
+
+    /// Whether `binding` is written other than by its `allowed` plain
+    /// assignments (resets to `undefined` aside).
+    fn rebound(&self, binding: Binding<'a>, allowed: usize) -> bool {
+        let mut assignments = 0;
+        for u in self.uses(binding) {
+            if self.assignment_at(u) {
+                assignments += 1;
+            } else if (self.writes_at(u + 1) && !self.lexed.is(u + 1, "="))
+                || self.updated_before(u)
+                || self.in_pattern.get(u).copied().unwrap_or(true)
+                || self.loop_target(u, u + 1)
+            {
+                return true;
+            }
+        }
+        assignments > allowed
     }
 
     /// An assignment to the identifier at `i`, other than a reset to
@@ -829,8 +1083,8 @@ impl<'a> Program<'a> {
     fn single_assignment(&self, binding: Binding<'a>) -> bool {
         self.uses(binding)
             .filter(|&i| self.assignment_at(i))
-            .count()
-            <= 1
+            .nth(1)
+            .is_none()
     }
 
     /// The binding a function definition is known by.
@@ -853,7 +1107,17 @@ impl<'a> Program<'a> {
                 .filter(|&i| self.lexed.kind(i) == Some(Kind::Ident))
                 .map(|i| self.word(i))
                 .collect();
-            let strings: Vec<String> = (start..end).filter_map(|i| self.lexed.string(i)).collect();
+            // Only short literals can name the methods looked for; decoding
+            // every literal would read a long one once per enclosing function.
+            let strings: Vec<String> = (start..end)
+                .filter(|&i| {
+                    self.lexed
+                        .tokens
+                        .get(i)
+                        .is_some_and(|t| t.end - t.start <= 16)
+                })
+                .filter_map(|i| self.lexed.string(i))
+                .collect();
             let has = |w: &str| words.contains(w) || strings.iter().any(|s| s == w);
             if arity >= 2 && end - start <= 80 && has("push") && has("shift") {
                 found.push((binding, Callee::Rotate));
@@ -915,6 +1179,7 @@ impl<'a> Program<'a> {
     fn find_caches(&mut self) {
         let n = self.lexed.tokens.len();
         let mut found = Vec::new();
+        let mut seen = HashSet::new();
         for i in 1..n {
             if self.lexed.is(i, "=")
                 && self.lexed.is(i + 1, "{")
@@ -922,8 +1187,8 @@ impl<'a> Program<'a> {
                 && self.lexed.kind(i - 1) == Some(Kind::Ident)
                 && !(i >= 2 && self.lexed.is(i - 2, "."))
             {
-                let binding = self.resolve(self.word(i - 1), i - 1);
-                if self.indexed_once(binding, true) {
+                let binding = self.binding(i - 1);
+                if seen.insert(binding) && self.indexed_once(binding, true) {
                     found.push(binding);
                 }
             }
@@ -950,7 +1215,7 @@ impl<'a> Program<'a> {
             if !self.table_initializer(start, end) {
                 continue;
             }
-            let binding = self.resolve(self.word(i - 1), i - 1);
+            let binding = self.binding(i - 1);
             if self.natives.contains_key(&binding)
                 || !seen.insert(binding)
                 || !self.indexed_once(binding, false)
@@ -1019,7 +1284,15 @@ impl<'a> Program<'a> {
         let Some(blob) = blobs.pop() else {
             return;
         };
-        let mut names = Vec::new();
+        // Each `NAME = S.split("|")`, by the binding of NAME.
+        // Every check is made once per binding, however many splits repeat it.
+        let parameters: HashSet<Binding<'a>> = self
+            .defs
+            .iter()
+            .flat_map(|f| f.params.iter().map(|&p| (f.scope, self.word(p))))
+            .collect();
+        let mut decompressed: HashMap<Binding<'a>, bool> = HashMap::new();
+        let mut splits: HashMap<Binding<'a>, HashSet<usize>> = HashMap::new();
         for i in 0..n.saturating_sub(6) {
             if self.lexed.kind(i) == Some(Kind::Ident)
                 && self.lexed.is(i + 1, "=")
@@ -1029,11 +1302,24 @@ impl<'a> Program<'a> {
                 && self.lexed.is(i + 5, "(")
                 && self.lexed.string(i + 6).as_deref() == Some("|")
                 && self.lexed.is(i + 7, ")")
-                && !self.declared.contains(&self.resolve(self.word(i), i))
+                && !self.declared.contains(&self.binding(i))
+                && *decompressed
+                    .entry(self.binding(i + 2))
+                    .or_insert_with(|| self.only_decompressed(self.binding(i + 2), &parameters))
             {
-                names.push(self.word(i));
+                splits.entry(self.binding(i)).or_default().insert(i);
             }
         }
+        // NAME must hold that table everywhere: written only by those
+        // splits, and otherwise only read by index.
+        let names: Vec<&'a str> = splits
+            .iter()
+            .filter(|(binding, sites)| {
+                self.uses(**binding)
+                    .all(|u| sites.contains(&u) || self.read_only_index(u))
+            })
+            .map(|(binding, _)| binding.1)
+            .collect();
         if names.is_empty() {
             return;
         }
@@ -1046,6 +1332,27 @@ impl<'a> Program<'a> {
             .extend(blob.split('|').map(str::to_string));
         self.named_tables
             .extend(names.into_iter().map(|name| (name, index)));
+    }
+
+    /// Whether `binding` only ever holds an LZString decompression: every
+    /// assignment is `NAME = L.decompressFromUTF16(…)`, nothing else writes
+    /// it, and it is no function's parameter.
+    fn only_decompressed(&self, binding: Binding<'a>, parameters: &HashSet<Binding<'a>>) -> bool {
+        let lx = &self.lexed;
+        !parameters.contains(&binding)
+            && self.uses(binding).all(|u| {
+                if lx.is(u + 1, "=") {
+                    lx.kind(u + 2) == Some(Kind::Ident)
+                        && lx.is(u + 3, ".")
+                        && lx.is_word(u + 4, "decompressFromUTF16")
+                        && lx.is(u + 5, "(")
+                } else {
+                    !self.writes_at(u + 1)
+                        && !self.updated_before(u)
+                        && !self.in_pattern.get(u).copied().unwrap_or(true)
+                        && !self.loop_target(u, u + 1)
+                }
+            })
     }
 
     fn writes_at(&self, i: usize) -> bool {
@@ -1082,7 +1389,7 @@ impl<'a> Program<'a> {
                 && self.lexed.is(start + 3, "]"))
             || (self.lexed.is(start + 1, ".") && self.lexed.is_word(start + 2, "call"));
         if self.lexed.kind(start) == Some(Kind::Ident) && called {
-            let binding = self.resolve(self.word(start), start);
+            let binding = self.binding(start);
             if matches!(self.natives.get(&binding), Some(Callee::Rotate))
                 || self
                     .functions
@@ -1102,10 +1409,7 @@ impl<'a> Program<'a> {
         };
         let lzw = |i: usize| {
             self.lexed.kind(i) == Some(Kind::Ident)
-                && matches!(
-                    self.natives.get(&self.resolve(self.word(i), i)),
-                    Some(Callee::Lzw)
-                )
+                && matches!(self.natives.get(&self.binding(i)), Some(Callee::Lzw))
         };
         if (start..end.min(start + 16)).any(lz) {
             return true;
@@ -1136,7 +1440,7 @@ impl<'a> Program<'a> {
                 && self.lexed.is(i + 1, "[")
                 && self.lexed.kind(i + 2) == Some(Kind::Number)
                 && self.lexed.is(i + 3, "]")
-                && let Some(&t) = self.tables.get(&self.resolve(self.word(i), i))
+                && let Some(&t) = self.tables.get(&self.binding(i))
                 && let Some(index) = parse_number(self.word(i + 2)).and_then(f64_index)
                 && let Some(Value::Str(s)) = self.table_data.get(t).and_then(|t| t.items.get(index))
                 && let Some(alphabet) = alphabet(s)
@@ -1176,7 +1480,8 @@ fn lzw(text: &str, budget: &mut usize) -> Option<String> {
         dict.push((old.0, old.1 + 1));
         old = (start, out.len() - start);
     }
-    Some(String::from_utf16_lossy(&out))
+    // An unpaired surrogate has no `str` form: fail rather than replace it.
+    String::from_utf16(&out).ok()
 }
 
 /// Control flow out of a statement.
@@ -1211,6 +1516,10 @@ struct Run<'p, 'a> {
     /// Decoder calls made while evaluating the current site.
     site_decodes: usize,
     decoded_budget: usize,
+    /// See [`MAX_WORK`].
+    work: usize,
+    /// See [`MAX_NESTING`].
+    nesting: usize,
     decoded: usize,
     table_strings: usize,
     strings: Vec<String>,
@@ -1230,6 +1539,8 @@ impl<'p, 'a> Run<'p, 'a> {
             body_limit: MAX_BODY,
             site_decodes: 0,
             decoded_budget: MAX_DECODED,
+            work: MAX_WORK,
+            nesting: 0,
             decoded: 0,
             table_strings: 0,
             strings: Vec::new(),
@@ -1241,6 +1552,22 @@ impl<'p, 'a> Run<'p, 'a> {
         self.fuel = self.fuel.checked_sub(1)?;
         self.total = self.total.checked_sub(1)?;
         Some(())
+    }
+
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        self.work = self.work.checked_sub(bytes)?;
+        Some(())
+    }
+
+    /// Run `f` one nesting level deeper, failing past [`MAX_NESTING`].
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.nesting >= MAX_NESTING {
+            return None;
+        }
+        self.nesting += 1;
+        let out = f(self);
+        self.nesting -= 1;
+        out
     }
 
     fn lx(&self) -> &'p Lexed<'a> {
@@ -1290,7 +1617,7 @@ impl<'p, 'a> Run<'p, 'a> {
             if p.lexed.kind(i) != Some(Kind::Ident) || (i > 0 && p.lexed.is(i - 1, ".")) {
                 continue;
             }
-            let binding = p.resolve(p.word(i), i);
+            let binding = p.binding(i);
             if let Some(Callee::Lzw) = p.natives.get(&binding) {
                 lzw = Some(Callee::Lzw);
             } else if let Some(&def) = p.functions.get(&binding)
@@ -1355,7 +1682,7 @@ impl<'p, 'a> Run<'p, 'a> {
         if !(lx.is(open, "[") || lx.is(open, "(")) {
             return None;
         }
-        let binding = self.p.resolve(lx.text(i), i);
+        let binding = self.p.binding(i);
         let table = lx.is(open, "[")
             && (self.p.tables.contains_key(&binding)
                 || (self.p.named_tables.contains_key(lx.text(i))
@@ -1430,6 +1757,17 @@ impl<'p, 'a> Run<'p, 'a> {
         min: u8,
         live: bool,
     ) -> Option<(Value, usize, Place<'a>)> {
+        self.nested(|run| run.binary_expr(frame, i, end, min, live))
+    }
+
+    fn binary_expr(
+        &mut self,
+        frame: &mut Frame<'a>,
+        i: usize,
+        end: usize,
+        min: u8,
+        live: bool,
+    ) -> Option<(Value, usize, Place<'a>)> {
         self.tick()?;
         let lx = self.lx();
         let (mut value, mut i, mut place) = self.unary(frame, i, end, live)?;
@@ -1458,6 +1796,7 @@ impl<'p, 'a> Run<'p, 'a> {
                             rhs
                         } else {
                             let old = Self::read_place(frame, &place)?;
+                            self.charge(old.str_len() + rhs.str_len())?;
                             binary(op.trim_end_matches('='), &old, &rhs)?
                         };
                         Self::write_place(frame, &place, current.clone())?;
@@ -1514,6 +1853,7 @@ impl<'p, 'a> Run<'p, 'a> {
                     let next_min = if right { prec } else { prec + 1 };
                     let (rhs, next, _) = self.expr(frame, i + 1, end, next_min, live)?;
                     value = if live {
+                        self.charge(value.str_len() + rhs.str_len())?;
                         binary(op, &value, &rhs)?
                     } else {
                         Value::Opaque
@@ -1544,10 +1884,11 @@ impl<'p, 'a> Run<'p, 'a> {
             _ => None,
         };
         if let Some(op) = op {
-            let (v, next, _) = self.unary(frame, i + 1, end, live)?;
+            let (v, next, _) = self.nested(|run| run.unary(frame, i + 1, end, live))?;
             if !live {
                 return Some((Value::Opaque, next, Place::None));
             }
+            self.charge(v.str_len())?;
             let value = match op {
                 "!" => Value::Bool(!v.truthy()?),
                 "-" => Value::Num(-v.number()?),
@@ -1586,6 +1927,7 @@ impl<'p, 'a> Run<'p, 'a> {
                     table = None;
                     continue;
                 }
+                self.charge(key.str_len())?;
                 if let Some(t) = table.take() {
                     let index = f64_index(key.number()?)?;
                     let table = self.p.table_data.get(t)?;
@@ -1605,6 +1947,7 @@ impl<'p, 'a> Run<'p, 'a> {
                     place = Place::None;
                     continue;
                 }
+                self.charge(value.str_len())?;
                 (value, place) = member(&value, &key)?;
             } else if lx.is(i, ".") && lx.kind(i + 1) == Some(Kind::Ident) {
                 let key = lx.text(i + 1);
@@ -1636,10 +1979,11 @@ impl<'p, 'a> Run<'p, 'a> {
                         return None;
                     }
                     i = close + 1;
-                    value = string_method(key, &value, &arg)?;
+                    value = self.string_method(key, &value, &arg)?;
                     place = Place::None;
                     continue;
                 }
+                self.charge(value.str_len() + key.len())?;
                 (value, place) = member(&value, key)?;
             } else if lx.is(i, "(") {
                 let close = lx.partner(i)?;
@@ -1678,6 +2022,8 @@ impl<'p, 'a> Run<'p, 'a> {
     ) -> Option<(Value, usize, Place<'a>, Option<usize>)> {
         let lx = self.lx();
         let text = lx.text(i);
+        // Decoding a literal or hashing a name reads the whole token.
+        self.charge(text.len())?;
         match lx.kind(i)? {
             Kind::Number => Some((Value::Num(parse_number(text)?), i + 1, Place::None, None)),
             Kind::Str => Some((Value::from(lx.string(i)?), i + 1, Place::None, None)),
@@ -1739,8 +2085,14 @@ impl<'p, 'a> Run<'p, 'a> {
                     return None;
                 }
                 j = end + 1;
-                if live { k.text()? } else { String::new() }
+                if live {
+                    self.charge(k.str_len())?;
+                    k.text()?.into_owned()
+                } else {
+                    String::new()
+                }
             } else {
+                self.charge(lx.text(j).len())?;
                 let key = match lx.kind(j)? {
                     Kind::Str => lx.string(j)?,
                     Kind::Ident => lx.text(j).to_string(),
@@ -1782,7 +2134,7 @@ impl<'p, 'a> Run<'p, 'a> {
         if !live {
             return Some((Value::Opaque, i + 1, Place::None, None));
         }
-        let binding = self.p.resolve(name, i);
+        let binding = self.p.binding(i);
         if frame.scope == Some(binding.0)
             && let Some(v) = frame.locals.get(name)
         {
@@ -1862,6 +2214,44 @@ impl<'p, 'a> Run<'p, 'a> {
         Some(items)
     }
 
+    /// `target.split(arg)` or `target.join(arg)`, charging every byte read
+    /// or written before it is touched.
+    fn string_method(&mut self, name: &str, target: &Value, arg: &Value) -> Option<Value> {
+        match (name, target) {
+            ("split", Value::Str(s)) => {
+                let sep = arg.text()?;
+                if sep.is_empty() {
+                    return None;
+                }
+                self.charge(s.len())?;
+                let items: Vec<Value> = s
+                    .split(&*sep)
+                    .take(MAX_TABLE + 1)
+                    .map(Value::from)
+                    .collect();
+                (items.len() <= MAX_TABLE)
+                    .then(|| Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
+            }
+            ("join", Value::Obj(object)) => {
+                let sep = arg.text()?;
+                let object = object.borrow();
+                let mut out = String::new();
+                for (n, item) in object.items.iter().enumerate() {
+                    let text = item.text()?;
+                    let sep = if n == 0 { "" } else { &*sep };
+                    self.charge(1 + sep.len() + text.len())?;
+                    if out.len() + sep.len() + text.len() > MAX_DECODED {
+                        return None;
+                    }
+                    out.push_str(sep);
+                    out.push_str(&text);
+                }
+                Some(Value::from(out))
+            }
+            _ => None,
+        }
+    }
+
     fn read_place(frame: &Frame<'a>, place: &Place<'a>) -> Option<Value> {
         match place {
             Place::None => None,
@@ -1877,6 +2267,9 @@ impl<'p, 'a> Run<'p, 'a> {
                 frame.locals.insert(name, value);
                 Some(())
             }
+            // An object stored into another can close a reference cycle,
+            // which `Rc` never frees: each run would leak it for good.
+            Place::Member(..) if matches!(value, Value::Obj(_)) => None,
             Place::Member(object, key) => object.borrow_mut().set(key, value),
         }
     }
@@ -1886,6 +2279,7 @@ impl<'p, 'a> Run<'p, 'a> {
         match callee {
             Callee::Base91(alphabet) => {
                 let text = first()?;
+                self.charge(text.len())?;
                 self.decoded_budget = self.decoded_budget.checked_sub(text.len())?;
                 let bytes = base91(text.as_bytes(), self.p.alphabets.get(alphabet)?);
                 let decoded: Rc<str> = String::from_utf8(bytes).ok()?.into();
@@ -1894,6 +2288,7 @@ impl<'p, 'a> Run<'p, 'a> {
             }
             Callee::Lzw => {
                 let text = first()?;
+                self.charge(text.len())?;
                 let decoded = lzw(&text, &mut self.decoded_budget)?;
                 self.site_decodes += 1;
                 let items: Vec<Value> = decoded.split('|').map(Value::from).collect();
@@ -1906,6 +2301,7 @@ impl<'p, 'a> Run<'p, 'a> {
             }
             Callee::LzString => {
                 let text = first()?;
+                self.charge(text.len())?;
                 let decoded = super::decompress_utf16(&text, &mut self.decoded_budget)?;
                 self.site_decodes += 1;
                 for piece in decoded.split('|') {
@@ -1918,6 +2314,7 @@ impl<'p, 'a> Run<'p, 'a> {
                     return None;
                 };
                 let count = f64_index(args.get(1)?.number()?)?;
+                self.charge(array.borrow().items.len())?;
                 let mut items = array.borrow().items.clone();
                 if !items.is_empty() {
                     let len = items.len();
@@ -1989,6 +2386,15 @@ impl<'p, 'a> Run<'p, 'a> {
     }
 
     fn statement(&mut self, frame: &mut Frame<'a>, i: usize, end: usize) -> Option<(Flow, usize)> {
+        self.nested(|run| run.statement_at(frame, i, end))
+    }
+
+    fn statement_at(
+        &mut self,
+        frame: &mut Frame<'a>,
+        i: usize,
+        end: usize,
+    ) -> Option<(Flow, usize)> {
         self.tick()?;
         let lx = self.lx();
         let text = lx.text(i);
@@ -2044,10 +2450,10 @@ impl<'p, 'a> Run<'p, 'a> {
                     return None;
                 }
                 let take = cond.truthy()?;
-                let then_end = self.statement_end(close + 1, end)?;
+                let then_end = self.statement_end(close + 1, end, self.nesting)?;
                 let has_else = lx.is_word(then_end, "else");
                 let else_end = if has_else {
-                    self.statement_end(then_end + 1, end)?
+                    self.statement_end(then_end + 1, end, self.nesting)?
                 } else {
                     then_end
                 };
@@ -2081,35 +2487,45 @@ impl<'p, 'a> Run<'p, 'a> {
         }
     }
 
-    /// The token after the statement starting at `i`, without running it.
-    fn statement_end(&self, i: usize, end: usize) -> Option<usize> {
+    /// The token after the statement starting at `i`, without running it;
+    /// `depth` counts toward [`MAX_NESTING`] like the statements it skips.
+    fn statement_end(&mut self, i: usize, end: usize, depth: usize) -> Option<usize> {
+        if depth >= MAX_NESTING {
+            return None;
+        }
         let lx = self.lx();
         if lx.is(i, "{") {
             return Some(lx.partner(i)? + 1);
         }
         if lx.is_word(i, "if") {
             let close = lx.partner(i + 1)?;
-            let then_end = self.statement_end(close + 1, end)?;
+            let then_end = self.statement_end(close + 1, end, depth + 1)?;
             if lx.is_word(then_end, "else") {
-                return self.statement_end(then_end + 1, end);
+                return self.statement_end(then_end + 1, end, depth + 1);
             }
             return Some(then_end);
         }
+        // Skipping an untaken branch runs no step, so the scan is charged
+        // as work: a long branch skipped on every call must still cost.
         let mut j = i;
-        while j < end {
+        let stop = loop {
+            if j >= end {
+                break end;
+            }
             if let Some(p) = lx.partner(j) {
                 if p < j {
-                    return Some(j);
+                    break j;
                 }
                 j = p + 1;
                 continue;
             }
             if lx.is(j, ";") {
-                return Some(j + 1);
+                break j + 1;
             }
             j += 1;
-        }
-        Some(end)
+        };
+        self.charge(stop.saturating_sub(i))?;
+        Some(stop)
     }
 }
 
@@ -2137,34 +2553,13 @@ fn member<'a>(value: &Value, key: &str) -> Option<(Value, Place<'a>)> {
                 return Some((Value::Num(usize_f64(s.encode_utf16().count())), Place::None));
             }
             let index = array_index(key)?;
-            let unit = s.encode_utf16().nth(index);
-            Some((
-                unit.map_or(Value::Undefined, |u| {
-                    Value::from(String::from_utf16_lossy(&[u]))
-                }),
-                Place::None,
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn string_method(name: &str, target: &Value, arg: &Value) -> Option<Value> {
-    match (name, target) {
-        ("split", Value::Str(s)) => {
-            let sep = arg.text()?;
-            if sep.is_empty() {
-                return None;
-            }
-            let items: Vec<Value> = s.split(sep.as_str()).map(Value::from).collect();
-            (items.len() <= MAX_TABLE)
-                .then(|| Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
-        }
-        ("join", Value::Obj(object)) => {
-            let sep = arg.text()?;
-            let object = object.borrow();
-            let parts: Option<Vec<String>> = object.items.iter().map(Value::text).collect();
-            Some(Value::from(parts?.join(&sep)))
+            // A lone surrogate has no `str` form; replacing it would put
+            // back a different string.
+            let value = match s.encode_utf16().nth(index) {
+                Some(unit) => Value::from(char::from_u32(u32::from(unit))?.to_string()),
+                None => Value::Undefined,
+            };
+            Some((value, Place::None))
         }
         _ => None,
     }
@@ -2199,12 +2594,14 @@ fn binary(op: &str, a: &Value, b: &Value) -> Option<Value> {
     Some(match op {
         "+" => {
             if matches!(a, Value::Str(_)) || matches!(b, Value::Str(_)) {
-                let mut s = a.text()?;
-                s.push_str(&b.text()?);
-                if s.len() > MAX_DECODED {
+                let (a, b) = (a.text()?, b.text()?);
+                if a.len() + b.len() > MAX_DECODED {
                     return None;
                 }
-                Value::Str(s.into())
+                let mut s = String::with_capacity(a.len() + b.len());
+                s.push_str(&a);
+                s.push_str(&b);
+                Value::from(s)
             } else {
                 Value::Num(a.number()? + b.number()?)
             }
@@ -2257,6 +2654,68 @@ fn binary(op: &str, a: &Value, b: &Value) -> Option<Value> {
     })
 }
 
+/// For each token, where [`Program::expression_end`] stops from it: the first
+/// `,` or `;` at its own depth, or the bracket closing around it, bracket
+/// groups skipped. Filled right to left in one pass, so every lookup is O(1)
+/// and a chain like `a=a=a=…` or `x=>x=>…` costs linear time, not quadratic.
+fn expression_stops(lx: &Lexed<'_>) -> Vec<u32> {
+    let n = lx.tokens.len();
+    let mut stops = vec![u32::try_from(n).unwrap_or(u32::MAX); n + 1];
+    for i in (0..n).rev() {
+        let stop = match lx.partner(i) {
+            Some(p) if p < i => u32::try_from(i).ok(),
+            Some(p) => stops.get(p + 1).copied(),
+            None if lx.is(i, ",") || lx.is(i, ";") => u32::try_from(i).ok(),
+            None => stops.get(i + 1).copied(),
+        };
+        if let (Some(stop), Some(slot)) = (stop, stops.get_mut(i)) {
+            *slot = stop;
+        }
+    }
+    stops
+}
+
+/// For each token, whether it lies inside a destructuring assignment target:
+/// `[…]` or `{…}` followed by `=`, `of` or `in`. A `[` after an operand is a
+/// subscript (`x[i] = v`), not a pattern. Overlapping ranges are summed with
+/// a difference array, so nesting costs nothing extra.
+fn destructuring_targets(lx: &Lexed<'_>) -> Vec<bool> {
+    let n = lx.tokens.len();
+    let mut delta = vec![0i32; n + 1];
+    for close in 0..n {
+        let target = (lx.is(close, "]") || lx.is(close, "}"))
+            && (lx.is(close + 1, "=")
+                || lx.is_word(close + 1, "of")
+                || lx.is_word(close + 1, "in"));
+        let Some(open) = lx.partner(close).filter(|&open| target && open < close) else {
+            continue;
+        };
+        let subscript = lx.is(open, "[")
+            && open
+                .checked_sub(1)
+                .and_then(|b| Some(ends_operand(lx.kind(b)?, lx.text(b))))
+                .unwrap_or(false);
+        if subscript {
+            continue;
+        }
+        if let Some(d) = delta.get_mut(open) {
+            *d += 1;
+        }
+        if let Some(d) = delta.get_mut(close + 1) {
+            *d -= 1;
+        }
+    }
+    let mut depth = 0;
+    delta
+        .iter()
+        .take(n)
+        .map(|d| {
+            depth += d;
+            depth > 0
+        })
+        .collect()
+}
+
 /// Join adjacent string literals: `"Log" + "in Data"` becomes `"Login
 /// Data"`, wherever the join cannot change what the expression means.
 pub(super) fn fold_concatenation(source: &str) -> Option<String> {
@@ -2271,6 +2730,12 @@ pub(super) fn fold_concatenation(source: &str) -> Option<String> {
         }
         let prev = i - 1;
         match lexed.kind(prev) {
+            // A unary `+` converts: `+"1" + "2"` is the string "12", but
+            // `+"12"` is the number 12.
+            Some(Kind::Punct) if lexed.text(prev) == "+" => prev
+                .checked_sub(1)
+                .and_then(|b| Some(ends_operand(lexed.kind(b)?, lexed.text(b))))
+                .unwrap_or(false),
             Some(Kind::Punct) => matches!(
                 lexed.text(prev),
                 "(" | ","
@@ -2393,4 +2858,58 @@ pub(super) fn describe(source: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{number_text, string_number};
+
+    #[test]
+    fn numbers_print_as_javascript_prints_them() {
+        for (n, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (123.0, "123"),
+            (-5.0, "-5"),
+            (0.5, "0.5"),
+            (12.34, "12.34"),
+            (1.5e-6, "0.0000015"),
+            (1e-7, "1e-7"),
+            (1.25e-7, "1.25e-7"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e300, "1.5e+300"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (f64::NAN, "NaN"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(number_text(n), text, "{n:e}");
+        }
+    }
+
+    #[test]
+    fn strings_convert_as_javascript_converts_them() {
+        for (text, n) in [
+            ("", 0.0),
+            ("  42\n", 42.0),
+            ("\u{feff}7", 7.0),
+            ("-1.5e3", -1500.0),
+            ("+.5", 0.5),
+            ("0x1F", 31.0),
+            ("0B101", 5.0),
+            ("Infinity", f64::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY),
+        ] {
+            assert_eq!(string_number(text), Some(n), "{text:?}");
+        }
+        // Separators and Rust-only spellings are NaN in JavaScript.
+        for text in [
+            "1_000", "inf", "nan", "infinity", "--1", "+-1", "0x", "-0x10", "1e", ".", "\u{85}1",
+        ] {
+            assert!(string_number(text).is_some_and(f64::is_nan), "{text:?}");
+        }
+        // Not evaluated rather than approximated.
+        assert_eq!(string_number(&"9".repeat(2000)), None);
+        assert_eq!(string_number("0x20000000000001"), None);
+    }
 }

@@ -39,8 +39,8 @@ fn rva_offset(sections: &[Section], rva: u64) -> Option<usize> {
 
 /// Whether `data` holds `plain` with every byte negated.
 fn marker(data: &[u8], plain: &[u8]) -> bool {
-    data.windows(plain.len())
-        .any(|w| w.iter().zip(plain).all(|(&a, &b)| a == b.wrapping_neg()))
+    let negated: Vec<u8> = plain.iter().map(|b| b.wrapping_neg()).collect();
+    memchr::memmem::find(data, &negated).is_some()
 }
 
 /// Walk the type/name/language hierarchy below `off`, collecting
@@ -114,6 +114,12 @@ fn script_prefix(data: &[u8]) -> bool {
 /// RC4 keys: the upper-case hex MD5 of each eight-byte seed whose absolute
 /// address an executable section loads (`mov rax, imm64; mov [rip+x], rax`).
 fn keys(data: &[u8], pe: &image::Pe) -> Vec<Vec<u8>> {
+    /// Seed loads followed per file.
+    const MAX_LOADS: usize = 4096;
+    // Sections may overlap: the code scanned and the loads followed are
+    // bounded per file, not per section.
+    let mut scan_budget = data.len();
+    let mut loads = 0;
     let mut keys = Vec::new();
     for section in pe
         .sections
@@ -123,10 +129,21 @@ fn keys(data: &[u8], pe: &image::Pe) -> Vec<Vec<u8>> {
         let Some(code) = section.bytes(data) else {
             continue;
         };
-        for w in code.array_windows::<17>() {
+        let Some(left) = scan_budget.checked_sub(code.len()) else {
+            break;
+        };
+        scan_budget = left;
+        for at in memchr::memmem::find_iter(code, &[0x48, 0xb8]) {
+            let Some(w) = code.get(at..).and_then(<[u8]>::first_chunk::<17>) else {
+                break;
+            };
             let [0x48, 0xb8, a, b, c, d, e, f, g, h, 0x48, 0x89, 0x05, ..] = *w else {
                 continue;
             };
+            loads += 1;
+            if loads > MAX_LOADS {
+                return keys;
+            }
             let va = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
             let Some(seed) = va
                 .checked_sub(pe.image_base)
@@ -152,6 +169,7 @@ fn keys(data: &[u8], pe: &image::Pe) -> Vec<Vec<u8>> {
 #[must_use]
 pub fn recover(data: &[u8]) -> Vec<Script> {
     if data.len() > 32 * 1024 * 1024
+        || !data.starts_with(b"MZ")
         || !marker(data, b"p2eincfilepath")
         || !marker(data, b"powershell")
     {
