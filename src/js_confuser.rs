@@ -10,8 +10,21 @@
 //! literal its alphabet can decode, and reports the readable results as a
 //! JavaScript array. No JavaScript is executed and no control flow is
 //! resolved, so the strings come out in source order, not in use order.
+//!
+//! Where the decoder, its tables and its accessors can be told apart by
+//! shape, [`reduce`] also rewrites the program with every constant accessor
+//! call replaced by the string it returns, so the result reads as code; see
+//! that module. [`function_bodies`] recovers programs hidden in a constant
+//! `Function("…")` body, and [`layers`] stacks all of these with the
+//! obfuscator.io table reduction, so a program wrapped in several of them
+//! comes out in full.
 use memchr::memmem;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+mod lex;
+mod reduce;
+mod wrapper;
+pub use wrapper::{FunctionBody, function_bodies};
 
 /// Largest source scanned. Electron stealer bundles reach ~12 MiB.
 const MAX_SOURCE: usize = 32 * 1024 * 1024;
@@ -27,14 +40,23 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// Readable recovered strings needed before anything is reported.
 const MIN_READABLE: usize = 8;
 const BASE91_LEN: usize = 91;
+/// Smallest decoded string treated as an embedded program.
+const MIN_PROGRAM: usize = 1024;
+const MAX_PROGRAMS: usize = 8;
 
 /// Strings recovered from a js-confuser output.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Recovered {
-    /// A JavaScript array literal of the recovered strings, one per line.
+    /// The program with its concealed constants put back, when they could
+    /// be (see [`reduce`]), followed by a JavaScript array literal of the
+    /// recovered strings, one per line.
     pub source: String,
-    /// How many strings came from a basE91 alphabet or an LZString blob.
+    /// How many strings came from a basE91 alphabet or an LZString or LZW
+    /// blob.
     pub decoded: usize,
+    /// Decoded strings that are themselves programs, for a caller to
+    /// de-obfuscate in turn.
+    pub programs: Vec<String>,
 }
 
 /// The strings js-confuser concealed in `source`, or `None` when its runtime
@@ -45,10 +67,12 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     }
     let lz = memmem::find(source, b"decompressFromUTF16").is_some();
     let base91 = has_base91_runtime(source);
-    if !lz && !base91 {
+    let lzw = has_lzw_runtime(source);
+    if !lz && !base91 && !lzw {
         return None;
     }
     let source = std::str::from_utf8(source).ok()?;
+    let reduction = reduce::reduce(source);
     let literals = literals(source);
     let mut pieces: Vec<(String, bool)> = Vec::with_capacity(literals.len());
     let mut lz_budget = MAX_LZ_OUTPUT;
@@ -61,6 +85,10 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         }
         pieces.push((literal, false));
     }
+    if let Some(reduction) = &reduction {
+        pieces.extend(reduction.strings.iter().map(|s| (s.clone(), true)));
+    }
+    let programs = programs(&pieces);
     let alphabets = alphabets(&pieces);
     let mut work = MAX_WORK;
     let mut seen = HashSet::new();
@@ -87,10 +115,17 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         }
         lines.push(line);
     }
-    if readable < MIN_READABLE {
+    if readable < MIN_READABLE && reduction.is_none() {
         return None;
     }
-    let mut out = String::from("// strings js-confuser concealed, recovered statically\n[\n");
+    let mut out = String::new();
+    if let Some(reduction) = &reduction {
+        out.push_str("// js-confuser constants put back, recovered statically\n");
+        out.push_str(&reduction.source);
+        out.push_str("\n;\n");
+        decoded += reduction.decoded;
+    }
+    out.push_str("// strings js-confuser concealed, recovered statically\n[\n");
     for line in lines {
         out.push_str(&line);
         out.push_str(",\n");
@@ -99,7 +134,200 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     Some(Recovered {
         source: out,
         decoded,
+        programs,
     })
+}
+
+/// js-confuser's LZW String Compression runtime ends its decompressor with
+/// `out.join("").split("|")`.
+fn has_lzw_runtime(source: &[u8]) -> bool {
+    [&b"join('').split("[..], b"join(\"\").split("]
+        .iter()
+        .any(|marker| memmem::find(source, marker).is_some())
+}
+
+/// Decoded strings long enough and code-like enough to be a program of
+/// their own, as js-confuser leaves a nested stage for `new Function`.
+fn programs(pieces: &[(String, bool)]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    pieces
+        .iter()
+        .filter(|(text, decoded)| *decoded && text.len() >= MIN_PROGRAM && looks_like_program(text))
+        .filter(|(text, _)| seen.insert(text.as_str()))
+        .take(MAX_PROGRAMS)
+        .map(|(text, _)| text.clone())
+        .collect()
+}
+
+/// Statements and calls in a proportion text does not have.
+fn looks_like_program(text: &str) -> bool {
+    let head = text.get(..text.len().min(64)).unwrap_or(text);
+    let keyword = [
+        "var ",
+        "let ",
+        "const ",
+        "function",
+        "(function",
+        "!function",
+        "\"use strict",
+    ]
+    .iter()
+    .any(|k| head.trim_start().starts_with(k));
+    let punctuation = text
+        .bytes()
+        .filter(|b| matches!(b, b';' | b'(' | b'{' | b'='))
+        .count();
+    keyword && punctuation * 40 >= text.len()
+}
+
+/// One layer the JavaScript de-obfuscators recovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layer {
+    /// The method that produced this layer: `js-function-body`,
+    /// `js-confuser-strings`, `js-confuser-program` or
+    /// `js-constant-string-table`.
+    pub method: &'static str,
+    /// Every method from the original source to this layer, outermost
+    /// first; the last is [`Layer::method`].
+    pub chain: Vec<&'static str>,
+    /// Where the layer starts in its parent, when a method knows.
+    pub offset: usize,
+    /// The recovered source.
+    pub text: String,
+}
+
+/// Layers stacked deeper than this are not recovered.
+const MAX_DEPTH: usize = 4;
+const MAX_LAYERS: usize = 16;
+/// Bytes of layers recovered from one source.
+const MAX_LAYER_BYTES: usize = 96 * 1024 * 1024;
+
+/// Every layer the JavaScript de-obfuscators recover from `source`, applied
+/// in turn to each other's output: a `Function` body is unwrapped, an
+/// obfuscator.io table reduced, js-confuser constants put back, and a
+/// program found among the decoded strings recovered again, up to
+/// [`MAX_DEPTH`] layers deep. `string_table` is the caller's own
+/// [`crate::js_string_table::decode`] of `source`, if it made one: it is
+/// not reported again, only built on.
+pub fn layers(source: &str, string_table: Option<&str>) -> Vec<Layer> {
+    let mut stack = Stack::default();
+    stack.seen.insert(fingerprint(source));
+    // The root: its table reduction, when the caller made one, replaces it
+    // and is recovered from without being reported again.
+    if let Some(table) = string_table {
+        if stack.seen.insert(fingerprint(table)) {
+            stack.queue.push_back(Pending {
+                text: table.to_string(),
+                chain: vec!["js-constant-string-table"],
+                reduced: false,
+            });
+        }
+    } else {
+        stack.expand(source, &[], false);
+    }
+    while let Some(item) = stack.queue.pop_front() {
+        let table = if item.reduced {
+            None
+        } else {
+            string_table_of(&item.text)
+        };
+        match table {
+            Some(table) => stack.emit(&item.chain, "js-constant-string-table", 0, table, false),
+            None => stack.expand(&item.text, &item.chain, item.reduced),
+        }
+        for body in function_bodies(&item.text) {
+            stack.emit(
+                &item.chain,
+                "js-function-body",
+                body.offset,
+                body.text,
+                false,
+            );
+        }
+    }
+    stack.out
+}
+
+/// A layer waiting to be de-obfuscated in turn.
+struct Pending {
+    text: String,
+    chain: Vec<&'static str>,
+    /// Already js-confuser output: only its `Function` bodies remain.
+    reduced: bool,
+}
+
+#[derive(Default)]
+struct Stack {
+    out: Vec<Layer>,
+    queue: VecDeque<Pending>,
+    seen: HashSet<u64>,
+    bytes: usize,
+}
+
+impl Stack {
+    /// Recover the js-confuser layers and `Function` bodies of `text`.
+    fn expand(&mut self, text: &str, chain: &[&'static str], reduced: bool) {
+        if !reduced && let Some(found) = recover(text.as_bytes()) {
+            self.emit(chain, "js-confuser-strings", 0, found.source, true);
+            for program in found.programs {
+                self.emit(chain, "js-confuser-program", 0, program, false);
+            }
+        }
+        if chain.is_empty() {
+            for body in function_bodies(text) {
+                self.emit(chain, "js-function-body", body.offset, body.text, false);
+            }
+        }
+    }
+
+    fn emit(
+        &mut self,
+        parent: &[&'static str],
+        method: &'static str,
+        offset: usize,
+        text: String,
+        reduced: bool,
+    ) {
+        if self.out.len() >= MAX_LAYERS
+            || self.bytes + text.len() > MAX_LAYER_BYTES
+            || !self.seen.insert(fingerprint(&text))
+        {
+            return;
+        }
+        self.bytes += text.len();
+        let mut chain = parent.to_vec();
+        chain.push(method);
+        if chain.len() < MAX_DEPTH {
+            self.queue.push_back(Pending {
+                text: text.clone(),
+                chain: chain.clone(),
+                reduced,
+            });
+        }
+        self.out.push(Layer {
+            method,
+            chain,
+            offset,
+            text,
+        });
+    }
+}
+
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The obfuscator.io table reduction of a recovered layer, parsed here
+/// because no caller has a tree for it.
+fn string_table_of(text: &str) -> Option<String> {
+    if !(text.contains("parseInt") && text.contains("push") && text.contains("shift")) {
+        return None;
+    }
+    let tree = crate::script::javascript(text)?;
+    crate::js_string_table::decode(text, &tree)
 }
 
 /// The basE91 decoder: `n += (v & 8191) > 88 ? 13 : 14`. js-confuser may hoist

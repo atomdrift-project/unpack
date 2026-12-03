@@ -325,3 +325,53 @@ fn timing() {
         );
     }
 }
+
+/// Diagnostics on a real file: `UNPACK_DIAG=a.js cargo test --release --lib
+/// js_confuser::tests::diagnose -- --ignored --nocapture`.
+#[test]
+#[ignore = "diagnostics; needs UNPACK_DIAG"]
+fn diagnose() {
+    let Ok(path) = std::env::var("UNPACK_DIAG") else {
+        return;
+    };
+    let data = std::fs::read(&path).unwrap();
+    let text = std::str::from_utf8(&data).unwrap();
+    let start = std::time::Instant::now();
+    let lexed = lex::lex(text, 8_000_000);
+    println!(
+        "lex: {:?} tokens in {:?}",
+        lexed.as_ref().map(|l| l.tokens.len()),
+        start.elapsed()
+    );
+    if let Some(l) = &lexed {
+        let mut big: Vec<_> = l
+            .tokens
+            .iter()
+            .map(|t| (t.end - t.start, t.start, t.kind))
+            .collect();
+        big.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        println!("largest tokens {:?}", &big[..big.len().min(5)]);
+    }
+    println!("{}", reduce::describe(text));
+    let start = std::time::Instant::now();
+    let reduced = reduce::reduce(text);
+    println!(
+        "reduce: {:?} in {:?}",
+        reduced
+            .as_ref()
+            .map(|r| (r.source.len(), r.decoded, r.strings.len())),
+        start.elapsed()
+    );
+    let found = recover(&data);
+    println!(
+        "recover: {:?}",
+        found
+            .as_ref()
+            .map(|f| (f.source.len(), f.decoded, f.programs.len()))
+    );
+    if let Ok(out) = std::env::var("UNPACK_DIAG_OUT")
+        && let Some(found) = found
+    {
+        std::fs::write(out, found.source).unwrap();
+    }
+}

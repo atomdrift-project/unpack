@@ -152,10 +152,7 @@ fn array_index(key: &str) -> Option<usize> {
         .flatten()
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "indices are far below 2^53"
-)]
+#[expect(clippy::cast_precision_loss, reason = "indices are far below 2^53")]
 fn usize_f64(n: usize) -> f64 {
     n as f64
 }
@@ -345,11 +342,21 @@ struct Program<'a> {
     parent: Vec<u32>,
     scope_at: Vec<u32>,
     declared: HashSet<Binding<'a>>,
+    /// Identifier tokens by name, property names excluded.
+    occurrences: HashMap<&'a str, Vec<u32>>,
+    /// Tokens that name a variable in a `var`/`let`/`const` list.
+    declaration_tokens: HashSet<usize>,
+    /// The function whose body scope each scope is.
+    scope_function: HashMap<u32, usize>,
     functions: HashMap<Binding<'a>, usize>,
     defs: Vec<Function>,
     natives: HashMap<Binding<'a>, Callee>,
     tables: HashMap<Binding<'a>, usize>,
     table_values: Vec<Rc<Vec<Value>>>,
+    /// Whether each table came out of a decompressor or decoder.
+    table_decoded: Vec<bool>,
+    /// Strings decoders produced while tables were built.
+    table_strings: Vec<String>,
     caches: HashSet<Binding<'a>>,
     alphabets: Vec<[u8; 128]>,
 }
@@ -369,6 +376,9 @@ pub(super) fn reduce(source: &str) -> Option<Reduction> {
         return None;
     }
     let mut run = Run::new(&program);
+    for text in &program.table_strings {
+        run.record(&text.as_str().into());
+    }
     let rewritten = run.rewrite()?;
     let source = fold_concatenation(&rewritten).unwrap_or(rewritten);
     let readable = run
@@ -394,15 +404,21 @@ impl<'a> Program<'a> {
             parent: vec![0],
             scope_at: vec![0; n],
             declared: HashSet::new(),
+            occurrences: HashMap::new(),
+            declaration_tokens: HashSet::new(),
+            scope_function: HashMap::new(),
             functions: HashMap::new(),
             defs: Vec::new(),
             natives: HashMap::new(),
             tables: HashMap::new(),
             table_values: Vec::new(),
+            table_decoded: Vec::new(),
+            table_strings: Vec::new(),
             caches: HashSet::new(),
             alphabets: Vec::new(),
         };
         program.build_scopes()?;
+        program.index_names();
         program.declare();
         Some(program)
     }
@@ -537,6 +553,7 @@ impl<'a> Program<'a> {
 
     fn declare(&mut self) {
         let n = self.lexed.tokens.len();
+        let mut expressions = Vec::new();
         let mut i = 0;
         while i < n {
             let word = self.word(i);
@@ -546,14 +563,13 @@ impl<'a> Program<'a> {
             }
             match word {
                 "function" => {
-                    let mut j = i + 1;
-                    if self.lexed.is(j, "*") {
-                        j += 1;
-                    }
-                    let named = self.lexed.kind(j) == Some(Kind::Ident) && self.lexed.is(j + 1, "(");
+                    let generator = self.lexed.is(i + 1, "*");
+                    let j = if generator { i + 2 } else { i + 1 };
+                    let named =
+                        self.lexed.kind(j) == Some(Kind::Ident) && self.lexed.is(j + 1, "(");
                     let open = if named { j + 1 } else { j };
+                    let scope = self.scope_at.get(i).copied().unwrap_or(0);
                     if named {
-                        let scope = self.scope_at.get(i).copied().unwrap_or(0);
                         self.declared.insert((scope, self.word(j)));
                     }
                     if self.lexed.is(open, "(")
@@ -563,18 +579,19 @@ impl<'a> Program<'a> {
                     {
                         let (params, rest) = self.params(open, close);
                         let def = self.defs.len();
+                        let body_scope = self.scope_at.get(close + 1).copied().unwrap_or(0);
                         self.defs.push(Function {
                             params,
                             rest,
                             body: (close + 2, end),
-                            scope: self.scope_at.get(close + 1).copied().unwrap_or(0),
+                            scope: body_scope,
                         });
-                        let generator = self.lexed.is(i + 1, "*");
-                        if named && !generator {
-                            let scope = self.scope_at.get(i).copied().unwrap_or(0);
+                        self.scope_function.insert(body_scope, def);
+                        if generator {
+                        } else if named && !self.expression_position(i) {
                             self.functions.insert((scope, self.word(j)), def);
-                        } else if !generator {
-                            self.bind_expression(i, def);
+                        } else {
+                            expressions.push((i, def));
                         }
                     }
                 }
@@ -583,6 +600,7 @@ impl<'a> Program<'a> {
                     let mut j = i + 1;
                     while self.lexed.kind(j) == Some(Kind::Ident) {
                         self.declared.insert((scope, self.word(j)));
+                        self.declaration_tokens.insert(j);
                         j += 1;
                         if self.lexed.is(j, "=") {
                             j = self.expression_end(j + 1, n);
@@ -607,30 +625,64 @@ impl<'a> Program<'a> {
             }
             i += 1;
         }
+        for (function, def) in expressions {
+            self.bind_expression(function, def);
+        }
+    }
+
+    /// Whether the `function` keyword at `i` starts an expression rather
+    /// than a declaration.
+    fn expression_position(&self, i: usize) -> bool {
+        let Some(prev) = i.checked_sub(1) else {
+            return false;
+        };
+        match self.lexed.kind(prev) {
+            Some(Kind::Punct) => !matches!(self.word(prev), ";" | "{" | "}"),
+            Some(Kind::Ident) => matches!(self.word(prev), "return" | "typeof" | "void" | "new"),
+            _ => false,
+        }
     }
 
     /// `NAME = function(...){...}`, or `NAME = wrap(function(...){...}, n)`
-    /// where `wrap` is a length-preserving helper.
+    /// where `wrap` sets the function's length and returns it.
     fn bind_expression(&mut self, function: usize, def: usize) {
         let mut at = function;
-        if at >= 2
+        if at >= 4
             && self.lexed.is(at - 1, "(")
             && self.lexed.kind(at - 2) == Some(Kind::Ident)
-            && at >= 4
             && self.lexed.is(at - 3, "=")
+            && self.returns_first_parameter(self.resolve(self.word(at - 2), at - 2))
         {
             at -= 2;
         }
         if at >= 2 && self.lexed.is(at - 1, "=") && self.lexed.kind(at - 2) == Some(Kind::Ident) {
             let name_at = at - 2;
-            if name_at > 0 && self.lexed.is(name_at - 1, ".") {
+            if name_at > 0 && (self.lexed.is(name_at - 1, ".") || self.lexed.is(name_at - 1, "?."))
+            {
                 return;
             }
             let binding = self.resolve(self.word(name_at), name_at);
-            if self.single_assignment(binding) {
+            if !self.functions.contains_key(&binding) && self.single_assignment(binding) {
                 self.functions.insert(binding, def);
             }
         }
+    }
+
+    /// A helper ending in `return <its first parameter>`.
+    fn returns_first_parameter(&self, binding: Binding<'a>) -> bool {
+        let Some(f) = self.functions.get(&binding).and_then(|&d| self.defs.get(d)) else {
+            return false;
+        };
+        let Some(&first) = f.params.first() else {
+            return false;
+        };
+        let mut last = f.body.1;
+        if last > f.body.0 && self.lexed.is(last - 1, ";") {
+            last -= 1;
+        }
+        last >= f.body.0 + 2
+            && self.lexed.is_word(last - 2, "return")
+            && self.word(last - 1) == self.word(first)
     }
 
     fn resolve(&self, name: &'a str, at: usize) -> Binding<'a> {
@@ -644,15 +696,56 @@ impl<'a> Program<'a> {
         (0, name)
     }
 
-    /// Identifier tokens that refer to `binding`, excluding property names.
+    fn index_names(&mut self) {
+        let lx = &self.lexed;
+        for i in 0..lx.tokens.len() {
+            if lx.kind(i) != Some(Kind::Ident) {
+                continue;
+            }
+            if i > 0 && (lx.is(i - 1, ".") || lx.is(i - 1, "?.")) {
+                continue;
+            }
+            // An object literal key: `{name: v}` or `, name: v`.
+            if lx.is(i + 1, ":") && i > 0 && (lx.is(i - 1, "{") || lx.is(i - 1, ",")) {
+                continue;
+            }
+            if let Ok(at) = u32::try_from(i) {
+                self.occurrences.entry(lx.text(i)).or_default().push(at);
+            }
+        }
+    }
+
+    /// Identifier tokens that refer to `binding`, declarations included.
     fn uses(&self, binding: Binding<'a>) -> impl Iterator<Item = usize> + '_ {
-        (0..self.lexed.tokens.len()).filter(move |&i| {
-            self.lexed.kind(i) == Some(Kind::Ident)
-                && self.word(i) == binding.1
-                && !(i > 0 && (self.lexed.is(i - 1, ".") || self.lexed.is(i - 1, "?.")))
-                && !(self.lexed.is(i + 1, ":") && i > 0 && (self.lexed.is(i - 1, "{") || self.lexed.is(i - 1, ",")) && !self.lexed.is(i + 1, "?"))
-                && self.resolve(binding.1, i) == binding
-        })
+        self.occurrences
+            .get(binding.1)
+            .into_iter()
+            .flatten()
+            .map(|&i| i as usize)
+            .filter(move |&i| self.resolve(binding.1, i) == binding)
+    }
+
+    /// Whether every use of `binding` other than its assignments and
+    /// declarations indexes it, and it is assigned exactly once.
+    fn indexed_once(&self, binding: Binding<'a>, writable: bool) -> bool {
+        let mut assignments = 0;
+        for u in self.uses(binding) {
+            if self.assignment_at(u) {
+                assignments += 1;
+                if assignments > 1 {
+                    return false;
+                }
+            } else if self.declaration_tokens.contains(&u) {
+            } else if !(self.lexed.is(u + 1, "[")
+                && self
+                    .lexed
+                    .partner(u + 1)
+                    .is_some_and(|close| writable || !self.writes_at(close + 1)))
+            {
+                return false;
+            }
+        }
+        assignments == 1
     }
 
     fn assignment_at(&self, i: usize) -> bool {
@@ -660,7 +753,15 @@ impl<'a> Program<'a> {
     }
 
     fn single_assignment(&self, binding: Binding<'a>) -> bool {
-        self.uses(binding).filter(|&i| self.assignment_at(i)).count() <= 1
+        self.uses(binding)
+            .filter(|&i| self.assignment_at(i))
+            .count()
+            <= 1
+    }
+
+    /// The binding a function definition is known by.
+    fn def_bindings(&self) -> HashMap<usize, Binding<'a>> {
+        self.functions.iter().map(|(&b, &d)| (d, b)).collect()
     }
 
     fn find_natives(&mut self) {
@@ -668,22 +769,19 @@ impl<'a> Program<'a> {
         for (&binding, &def) in &self.functions {
             let f = &self.defs[def];
             let (start, end) = f.body;
-            if end.saturating_sub(start) > MAX_BODY * 4 {
+            if end - start > 400 {
                 continue;
             }
             let arity = f.params.len();
-            let body = start..end;
-            let words: HashSet<&str> = body
-                .clone()
-                .filter(|&i| matches!(self.lexed.kind(i), Some(Kind::Ident)))
+            let words: HashSet<&str> = (start..end)
+                .filter(|&i| self.lexed.kind(i) == Some(Kind::Ident))
                 .map(|i| self.word(i))
                 .collect();
-            let strings: Vec<String> = body.clone().filter_map(|i| self.lexed.string(i)).collect();
+            let strings: Vec<String> = (start..end).filter_map(|i| self.lexed.string(i)).collect();
             let has = |w: &str| words.contains(w) || strings.iter().any(|s| s == w);
             if arity >= 2 && end - start <= 80 && has("push") && has("shift") {
                 found.push((binding, Callee::Rotate));
             } else if arity == 1
-                && end - start <= 400
                 && has("charCodeAt")
                 && has("split")
                 && has("join")
@@ -691,17 +789,51 @@ impl<'a> Program<'a> {
                 && strings.iter().any(|s| s == "|")
             {
                 found.push((binding, Callee::Lzw));
-            } else if (arity == 1 || f.rest)
-                && let Some(alphabet) = strings.iter().find_map(|s| alphabet_index(s))
-            {
-                let index = self.alphabets.len();
-                self.alphabets.push(alphabet);
-                found.push((binding, Callee::Base91(index)));
             }
         }
-        // Deterministic order regardless of hash iteration.
         found.sort_by(|a, b| a.0.cmp(&b.0));
         self.natives.extend(found);
+        let literals: Vec<(usize, [u8; 128])> = (0..self.lexed.tokens.len())
+            .filter(|&i| {
+                self.lexed.kind(i) == Some(Kind::Str)
+                    && self
+                        .lexed
+                        .tokens
+                        .get(i)
+                        .is_some_and(|t| t.end - t.start >= 93)
+            })
+            .filter_map(|i| Some((i, alphabet_index(&self.lexed.string(i)?)?)))
+            .take(256)
+            .collect();
+        self.bind_decoders(literals);
+    }
+
+    /// Make the innermost one-argument function around each alphabet a
+    /// basE91 decoder.
+    fn bind_decoders(&mut self, alphabets: Vec<(usize, [u8; 128])>) {
+        let bindings = self.def_bindings();
+        for (at, alphabet) in alphabets {
+            let mut scope = self.scope_at.get(at).copied().unwrap_or(0);
+            for _ in 0..MAX_SCOPE_DEPTH {
+                if scope == 0 {
+                    break;
+                }
+                if let Some(&def) = self.scope_function.get(&scope)
+                    && let Some(&binding) = bindings.get(&def)
+                    && let Some(f) = self.defs.get(def)
+                    && (f.params.len() == 1 || f.rest)
+                    && f.body.1 - f.body.0 <= MAX_BODY * 4
+                {
+                    if !self.natives.contains_key(&binding) {
+                        let index = self.alphabets.len();
+                        self.alphabets.push(alphabet);
+                        self.natives.insert(binding, Callee::Base91(index));
+                    }
+                    break;
+                }
+                scope = self.parent.get(scope as usize).copied().unwrap_or(0);
+            }
+        }
     }
 
     /// `NAME = {}` assigned once, and only ever indexed: a decode cache.
@@ -716,10 +848,7 @@ impl<'a> Program<'a> {
                 && !(i >= 2 && self.lexed.is(i - 2, "."))
             {
                 let binding = self.resolve(self.word(i - 1), i - 1);
-                let only_indexed = self
-                    .uses(binding)
-                    .all(|u| u == i - 1 || self.lexed.is(u + 1, "["));
-                if only_indexed && self.single_assignment(binding) {
+                if self.indexed_once(binding, true) {
                     found.push(binding);
                 }
             }
@@ -733,6 +862,7 @@ impl<'a> Program<'a> {
     fn find_tables(&mut self) {
         let n = self.lexed.tokens.len();
         let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
         for i in 1..n {
             if !self.lexed.is(i, "=") || self.lexed.kind(i - 1) != Some(Kind::Ident) {
                 continue;
@@ -745,32 +875,41 @@ impl<'a> Program<'a> {
             if !self.table_initializer(start, end) {
                 continue;
             }
-            candidates.push((i - 1, start, end));
+            let binding = self.resolve(self.word(i - 1), i - 1);
+            if self.natives.contains_key(&binding)
+                || !seen.insert(binding)
+                || !self.indexed_once(binding, false)
+            {
+                continue;
+            }
+            candidates.push((binding, start, end));
         }
-        for (name_at, start, end) in candidates {
-            let binding = self.resolve(self.word(name_at), name_at);
-            if self.tables.contains_key(&binding) || self.natives.contains_key(&binding) {
-                continue;
-            }
-            let indexed = self.uses(binding).all(|u| {
-                u == name_at
-                    || (self.lexed.is(u + 1, "[")
-                        && self
-                            .lexed
-                            .partner(u + 1)
-                            .is_some_and(|close| !self.writes_at(close + 1)))
-            });
-            if !indexed || !self.single_assignment(binding) {
-                continue;
-            }
-            let value = {
+        // A table may be built from another (a blob function reading the
+        // literal table), so evaluate in rounds until nothing new appears.
+        for _ in 0..3 {
+            let mut values = Vec::new();
+            let strings = {
                 let mut run = Run::new(self);
-                let frame_scope = self.scope_at.get(name_at).copied().unwrap_or(0);
-                run.table_value(start, end, frame_scope)
+                run.body_limit = MAX_TABLE * 2;
+                for &(binding, start, end) in &candidates {
+                    if self.tables.contains_key(&binding) {
+                        continue;
+                    }
+                    run.site_decodes = 0;
+                    if let Some(table) = run.table_value(start, end) {
+                        values.push((binding, table, run.site_decodes > 0));
+                    }
+                }
+                run.strings
             };
-            if let Some(values) = value {
+            self.table_strings.extend(strings);
+            if values.is_empty() {
+                break;
+            }
+            for (binding, table, decoded) in values {
                 let index = self.table_values.len();
-                self.table_values.push(Rc::new(values));
+                self.table_values.push(Rc::new(table));
+                self.table_decoded.push(decoded);
                 self.tables.insert(binding, index);
             }
         }
@@ -780,8 +919,23 @@ impl<'a> Program<'a> {
         self.lexed.kind(i) == Some(Kind::Punct)
             && matches!(
                 self.word(i),
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>="
-                    | ">>>=" | "**=" | "&&=" | "||=" | "??=" | "++" | "--"
+                "=" | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "|="
+                    | "&="
+                    | "^="
+                    | "<<="
+                    | ">>="
+                    | ">>>="
+                    | "**="
+                    | "&&="
+                    | "||="
+                    | "??="
+                    | "++"
+                    | "--"
             )
     }
 
@@ -800,52 +954,60 @@ impl<'a> Program<'a> {
                 return true;
             }
         }
-        // A decompressed table: the initializer names an LZW decompressor
-        // or LZString's UTF-16 decompressor.
-        end - start <= 4096
-            && (start..end).any(|i| {
-                (self.lexed.kind(i) == Some(Kind::Ident)
-                    && (self.word(i) == "decompressFromUTF16"
-                        || matches!(
-                            self.natives.get(&self.resolve(self.word(i), i)),
-                            Some(Callee::Lzw)
-                        )))
-                    || self.lexed.string(i).as_deref() == Some("decompressFromUTF16")
-            })
+        // A decompressed table: LZString's UTF-16 decompressor near the
+        // start, or an LZW decompressor called last (`L(B())`, or glue
+        // handed `(B, L)`).
+        let lz = |i: usize| {
+            (self.lexed.kind(i) == Some(Kind::Ident) && self.word(i) == "decompressFromUTF16")
+                || self.lexed.string(i).as_deref() == Some("decompressFromUTF16")
+        };
+        let lzw = |i: usize| {
+            self.lexed.kind(i) == Some(Kind::Ident)
+                && matches!(
+                    self.natives.get(&self.resolve(self.word(i), i)),
+                    Some(Callee::Lzw)
+                )
+        };
+        if (start..end.min(start + 16)).any(lz) {
+            return true;
+        }
+        let last = end - 1;
+        if !self.lexed.is(last, ")") {
+            return false;
+        }
+        let Some(open) = self.lexed.partner(last) else {
+            return false;
+        };
+        (open.saturating_sub(1)..last.min(open + 64)).any(lzw)
     }
 
     /// Decoders whose alphabet sits in a table rather than a literal.
     fn find_alphabets_in_tables(&mut self) {
+        let any = self.table_values.iter().any(|t| {
+            t.iter()
+                .any(|v| matches!(v, Value::Str(s) if alphabet_index(s).is_some()))
+        });
+        if !any {
+            return;
+        }
         let mut found = Vec::new();
-        for (&binding, &def) in &self.functions {
-            if self.natives.contains_key(&binding) {
-                continue;
-            }
-            let f = &self.defs[def];
-            if !(f.params.len() == 1 || f.rest) || f.body.1 - f.body.0 > MAX_BODY * 4 {
-                continue;
-            }
-            for i in f.body.0..f.body.1 {
-                if self.lexed.kind(i) == Some(Kind::Ident)
-                    && self.lexed.is(i + 1, "[")
-                    && self.lexed.kind(i + 2) == Some(Kind::Number)
-                    && self.lexed.is(i + 3, "]")
-                    && let Some(&t) = self.tables.get(&self.resolve(self.word(i), i))
-                    && let Some(index) = parse_number(self.word(i + 2)).and_then(f64_index)
-                    && let Some(Value::Str(s)) = self.table_values[t].get(index)
-                    && let Some(alphabet) = alphabet_index(s)
-                {
-                    found.push((binding, alphabet));
+        for i in 0..self.lexed.tokens.len() {
+            if self.lexed.kind(i) == Some(Kind::Ident)
+                && self.lexed.is(i + 1, "[")
+                && self.lexed.kind(i + 2) == Some(Kind::Number)
+                && self.lexed.is(i + 3, "]")
+                && let Some(&t) = self.tables.get(&self.resolve(self.word(i), i))
+                && let Some(index) = parse_number(self.word(i + 2)).and_then(f64_index)
+                && let Some(Value::Str(s)) = self.table_values[t].get(index)
+                && let Some(alphabet) = alphabet_index(s)
+            {
+                found.push((i, alphabet));
+                if found.len() >= 256 {
                     break;
                 }
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        for (binding, alphabet) in found {
-            let index = self.alphabets.len();
-            self.alphabets.push(alphabet);
-            self.natives.insert(binding, Callee::Base91(index));
-        }
+        self.bind_decoders(found);
     }
 }
 
@@ -957,7 +1119,8 @@ struct Run<'p, 'a> {
     depth: usize,
     failures: Vec<u32>,
     successes: Vec<u32>,
-    memo: HashMap<usize, Option<Value>>,
+    memo: HashMap<usize, Option<(Value, usize)>>,
+    body_limit: usize,
     /// Decoder calls made while evaluating the current site.
     site_decodes: usize,
     decoded_budget: usize,
@@ -977,6 +1140,7 @@ impl<'p, 'a> Run<'p, 'a> {
             failures: vec![0; p.defs.len()],
             successes: vec![0; p.defs.len()],
             memo: HashMap::new(),
+            body_limit: MAX_BODY,
             site_decodes: 0,
             decoded_budget: MAX_DECODED,
             decoded: 0,
@@ -1003,17 +1167,16 @@ impl<'p, 'a> Run<'p, 'a> {
     }
 
     /// Evaluate a table initializer `[start, end)` to its array.
-    fn table_value(&mut self, start: usize, end: usize, scope: u32) -> Option<Vec<Value>> {
+    fn table_value(&mut self, start: usize, end: usize) -> Option<Vec<Value>> {
         self.fuel = SITE_FUEL * 4;
         let mut frame = Frame {
             scope: None,
             locals: HashMap::new(),
         };
-        let _ = scope;
-        let (value, next, _) = self.expr(&mut frame, start, end, 2, true)?;
-        if next != end {
-            return None;
-        }
+        let value = match self.expr(&mut frame, start, end, 2, true) {
+            Some((value, next, _)) if next == end => value,
+            _ => self.decompressed_table(start, end)?,
+        };
         let Value::Obj(object) = value else {
             return None;
         };
@@ -1026,6 +1189,41 @@ impl<'p, 'a> Run<'p, 'a> {
             .iter()
             .all(|v| !matches!(v, Value::Obj(_) | Value::Func(_) | Value::Opaque))
             .then(|| object.items.clone())
+    }
+
+    /// An initializer that hands a blob function and an LZW decompressor to
+    /// glue the interpreter cannot follow: `L(B())` directly.
+    fn decompressed_table(&mut self, start: usize, end: usize) -> Option<Value> {
+        let p = self.p;
+        let mut lzw = None;
+        let mut blobs = Vec::new();
+        let last = end.checked_sub(1)?;
+        let open = p.lexed.partner(last).filter(|&o| o < last && o >= start)?;
+        for i in open.saturating_sub(1)..last.min(open + 64) {
+            if p.lexed.kind(i) != Some(Kind::Ident) || (i > 0 && p.lexed.is(i - 1, ".")) {
+                continue;
+            }
+            let binding = p.resolve(p.word(i), i);
+            if let Some(Callee::Lzw) = p.natives.get(&binding) {
+                lzw = Some(Callee::Lzw);
+            } else if let Some(&def) = p.functions.get(&binding)
+                && p.defs
+                    .get(def)
+                    .is_some_and(|f| f.params.is_empty() || (f.rest && f.params.len() == 1))
+            {
+                blobs.push(def);
+            }
+        }
+        let lzw = lzw?;
+        for def in blobs.into_iter().take(4) {
+            self.fuel = SITE_FUEL * 4;
+            if let Some(Value::Str(blob)) = self.call(Callee::User(def), Vec::new())
+                && let Some(table) = self.call(lzw, vec![Value::Str(blob)])
+            {
+                return Some(table);
+            }
+        }
+        None
     }
 
     /// The source with every constant site replaced by its literal.
@@ -1074,7 +1272,11 @@ impl<'p, 'a> Run<'p, 'a> {
         let table = self.p.tables.contains_key(&binding) && lx.is(open, "[");
         let call = lx.is(open, "(")
             && (self.p.natives.contains_key(&binding)
-                || self.p.functions.get(&binding).is_some_and(|&d| self.callable(d)));
+                || self
+                    .p
+                    .functions
+                    .get(&binding)
+                    .is_some_and(|&d| self.callable(d)));
         if !table && !call {
             return None;
         }
@@ -1096,24 +1298,28 @@ impl<'p, 'a> Run<'p, 'a> {
 
     fn callable(&self, def: usize) -> bool {
         let f = &self.p.defs[def];
-        f.body.1 - f.body.0 <= MAX_BODY
+        f.body.1 - f.body.0 <= self.body_limit
             && !(self.failures[def] >= MAX_FAILURES && self.successes[def] == 0)
     }
 
     /// Evaluate the site at `i` (`T[...]` or `F(...)`) at top level.
     fn site(&mut self, i: usize) -> Option<Value> {
-        if let Some(hit) = self.memo.get(&i) {
-            return hit.clone();
+        if let Some(hit) = self.memo.get(&i).cloned() {
+            let (value, decodes) = hit?;
+            self.site_decodes += decodes;
+            return Some(value);
         }
         let mut frame = Frame {
             scope: None,
             locals: HashMap::new(),
         };
         let close = self.lx().partner(i + 1)?;
+        let before = self.site_decodes;
         let result = self
             .expr(&mut frame, i, close + 1, 18, true)
             .and_then(|(v, next, _)| (next == close + 1).then_some(v));
-        self.memo.insert(i, result.clone());
+        let decodes = self.site_decodes - before;
+        self.memo.insert(i, result.clone().map(|v| (v, decodes)));
         result
     }
 
@@ -1137,7 +1343,9 @@ impl<'p, 'a> Run<'p, 'a> {
                 break;
             }
             let op = lx.text(i);
-            if lx.kind(i) != Some(Kind::Punct) && !(lx.kind(i) == Some(Kind::Ident) && matches!(op, "in" | "instanceof")) {
+            if lx.kind(i) != Some(Kind::Punct)
+                && !(lx.kind(i) == Some(Kind::Ident) && matches!(op, "in" | "instanceof"))
+            {
                 break;
             }
             let Some((prec, right)) = binary_precedence(op) else {
@@ -1286,6 +1494,9 @@ impl<'p, 'a> Run<'p, 'a> {
                 if let Some(t) = table.take() {
                     let index = f64_index(key.number()?)?;
                     value = self.p.table_values.get(t)?.get(index)?.clone();
+                    if self.p.table_decoded.get(t) == Some(&true) {
+                        self.site_decodes += 1;
+                    }
                     place = Place::None;
                     continue;
                 }
@@ -1408,6 +1619,8 @@ impl<'p, 'a> Run<'p, 'a> {
                 "false" => Some((Value::Bool(false), i + 1, Place::None, None)),
                 "null" => Some((Value::Null, i + 1, Place::None, None)),
                 "undefined" => Some((Value::Undefined, i + 1, Place::None, None)),
+                "NaN" => Some((Value::Num(f64::NAN), i + 1, Place::None, None)),
+                "Infinity" => Some((Value::Num(f64::INFINITY), i + 1, Place::None, None)),
                 "function" => {
                     // A function expression is a value the interpreter
                     // never calls.
@@ -1497,9 +1710,14 @@ impl<'p, 'a> Run<'p, 'a> {
         }
         if let Some(&t) = self.p.tables.get(&binding) {
             // At top level a constant site is memoized by its token.
-            if frame.scope.is_none() && lx.is(i + 1, "[") && let Some(close) = lx.partner(i + 1) {
+            if frame.scope.is_none()
+                && lx.is(i + 1, "[")
+                && let Some(close) = lx.partner(i + 1)
+            {
                 if let Some(hit) = self.memo.get(&i).cloned() {
-                    return hit.map(|v| (v, close + 1, Place::None, None));
+                    let (value, decodes) = hit?;
+                    self.site_decodes += decodes;
+                    return Some((value, close + 1, Place::None, None));
                 }
             }
             return Some((Value::Opaque, i + 1, Place::None, Some(t)));
@@ -1544,13 +1762,21 @@ impl<'p, 'a> Run<'p, 'a> {
                 let text = first()?;
                 let decoded = lzw(&text, &mut self.decoded_budget)?;
                 self.site_decodes += 1;
-                let items = decoded.split('|').map(Value::str).collect();
+                let items: Vec<Value> = decoded.split('|').map(Value::str).collect();
+                for item in &items {
+                    if let Value::Str(s) = item {
+                        self.record(s);
+                    }
+                }
                 Some(Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
             }
             Callee::LzString => {
                 let text = first()?;
                 let decoded = super::decompress_utf16(&text, &mut self.decoded_budget)?;
                 self.site_decodes += 1;
+                for piece in decoded.split('|') {
+                    self.record(&piece.into());
+                }
                 Some(Value::str(&decoded))
             }
             Callee::Rotate => {
@@ -1591,7 +1817,11 @@ impl<'p, 'a> Run<'p, 'a> {
         for (n, &param) in f.params.iter().enumerate() {
             let name = p.lexed.text(param);
             let value = if f.rest && n + 1 == f.params.len() {
-                let rest = if args.len() > n { args.split_off(n) } else { Vec::new() };
+                let rest = if args.len() > n {
+                    args.split_off(n)
+                } else {
+                    Vec::new()
+                };
                 Value::Obj(Rc::new(RefCell::new(Object::array(rest))))
             } else {
                 args.get(n).cloned().unwrap_or(Value::Undefined)
@@ -1699,8 +1929,8 @@ impl<'p, 'a> Run<'p, 'a> {
             }
             (
                 Kind::Ident,
-                "for" | "while" | "do" | "switch" | "try" | "throw" | "with" | "break"
-                | "continue" | "class" | "yield" | "await",
+                "for" | "while" | "do" | "switch" | "try" | "throw" | "with" | "break" | "continue"
+                | "class" | "yield" | "await",
             ) => None,
             _ => {
                 let (_, next, _) = self.expr(frame, i, end, 1, true)?;
@@ -1840,9 +2070,15 @@ fn binary(op: &str, a: &Value, b: &Value) -> Option<Value> {
         "|" => Value::Num(f64::from(to_i32(a.number()?) | to_i32(b.number()?))),
         "&" => Value::Num(f64::from(to_i32(a.number()?) & to_i32(b.number()?))),
         "^" => Value::Num(f64::from(to_i32(a.number()?) ^ to_i32(b.number()?))),
-        "<<" => Value::Num(f64::from(to_i32(a.number()?).wrapping_shl(to_u32(b.number()?) & 31))),
-        ">>" => Value::Num(f64::from(to_i32(a.number()?).wrapping_shr(to_u32(b.number()?) & 31))),
-        ">>>" => Value::Num(f64::from(to_u32(a.number()?).wrapping_shr(to_u32(b.number()?) & 31))),
+        "<<" => Value::Num(f64::from(
+            to_i32(a.number()?).wrapping_shl(to_u32(b.number()?) & 31),
+        )),
+        ">>" => Value::Num(f64::from(
+            to_i32(a.number()?).wrapping_shr(to_u32(b.number()?) & 31),
+        )),
+        ">>>" => Value::Num(f64::from(
+            to_u32(a.number()?).wrapping_shr(to_u32(b.number()?) & 31),
+        )),
         "===" => Value::Bool(strict_equal(a, b)?),
         "!==" => Value::Bool(!strict_equal(a, b)?),
         "==" => Value::Bool(loose_equal(a, b)?),
@@ -1890,8 +2126,24 @@ pub(super) fn fold_concatenation(source: &str) -> Option<String> {
         match lexed.kind(prev) {
             Some(Kind::Punct) => matches!(
                 lexed.text(prev),
-                "(" | "," | "=" | ":" | "?" | "[" | "{" | ";" | "+" | "&&" | "||" | "??" | "=>"
-                    | "}" | "==" | "===" | "!=" | "!==" | "+="
+                "(" | ","
+                    | "="
+                    | ":"
+                    | "?"
+                    | "["
+                    | "{"
+                    | ";"
+                    | "+"
+                    | "&&"
+                    | "||"
+                    | "??"
+                    | "=>"
+                    | "}"
+                    | "=="
+                    | "==="
+                    | "!="
+                    | "!=="
+                    | "+="
             ),
             Some(Kind::Ident) => matches!(lexed.text(prev), "return" | "case" | "in" | "of"),
             _ => false,
@@ -1932,4 +2184,65 @@ pub(super) fn fold_concatenation(source: &str) -> Option<String> {
     }
     out.push_str(source.get(copied..)?);
     Some(out)
+}
+
+/// What the reducer recognized in `source`, for diagnostics.
+#[cfg(test)]
+pub(super) fn describe(source: &str) -> String {
+    let Some(lexed) = lex(source, MAX_TOKENS) else {
+        return "lex failed".into();
+    };
+    let Some(mut p) = Program::new(lexed) else {
+        return "scopes failed".into();
+    };
+    p.find_natives();
+    p.find_caches();
+    p.find_tables();
+    p.find_alphabets_in_tables();
+    let mut out = format!(
+        "scopes {} functions {} defs {}\n",
+        p.parent.len(),
+        p.functions.len(),
+        p.defs.len()
+    );
+    let mut natives: Vec<_> = p
+        .natives
+        .iter()
+        .map(|(b, c)| format!("{b:?}={c:?}"))
+        .collect();
+    natives.sort();
+    out += &format!("natives {natives:?}\n");
+    let mut tables: Vec<_> = p
+        .tables
+        .iter()
+        .map(|(b, &t)| format!("{b:?}[{}]", p.table_values[t].len()))
+        .collect();
+    tables.sort();
+    out += &format!("tables {tables:?}\ncaches {:?}\n", p.caches);
+    if let Ok(name) = std::env::var("UNPACK_DIAG_CALL") {
+        let binding = (0, name.as_str());
+        if let Some(&def) = p.functions.get(&binding) {
+            let mut run = Run::new(&p);
+            run.fuel = SITE_FUEL;
+            let r = run.call(Callee::User(def), Vec::new());
+            out += &format!(
+                "call {name}: {:?} fuel left {}\n",
+                r.map(|v| v.text().map(|t| t.chars().take(200).collect::<String>())),
+                run.fuel
+            );
+        }
+    }
+    if let Ok(name) = std::env::var("UNPACK_DIAG_NAME") {
+        let binding = (0, name.as_str());
+        for u in p.uses(binding) {
+            let ok = p.lexed.is(u + 1, "[") || p.declaration_tokens.contains(&u);
+            if !ok || p.assignment_at(u) {
+                let t = p.lexed.tokens[u];
+                let from = (t.start as usize).saturating_sub(80);
+                let to = (t.end as usize + 80).min(source.len());
+                out += &format!("use {u} {:?}\n", source.get(from..to));
+            }
+        }
+    }
+    out
 }

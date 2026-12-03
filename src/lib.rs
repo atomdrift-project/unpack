@@ -229,7 +229,17 @@ pub const METHODS: &[(&str, &str)] = &[
     #[cfg(feature = "script")]
     (
         "js-confuser-strings",
-        "strings js-confuser concealed with basE91 or LZString",
+        "a js-confuser program with its concealed constants and strings put back",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "js-confuser-program",
+        "a program js-confuser concealed as one of its strings",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "js-function-body",
+        "the constant body of a Function(\"…\") or new Function(…) call",
     ),
     #[cfg(feature = "script")]
     (
@@ -466,21 +476,25 @@ fn pe(data: &[u8], options: Options, outcome: &mut Outcome) {
 /// of the input, made only when the markers they need are present.
 #[cfg(feature = "script")]
 fn scripts(data: &[u8], outcome: &mut Outcome) {
-    if let Some(found) = js_confuser::recover(data) {
-        outcome.push(
-            "js-confuser-strings/strings.js".to_string(),
-            "js-confuser-strings",
-            found.source.into_bytes(),
-        );
-    }
     let Ok(source) = std::str::from_utf8(data) else {
         return;
     };
     let javascript = ["parseInt", "Buffer", "data:text/javascript;base64,"];
+    let mut string_table = None;
     if javascript.iter().any(|marker| source.contains(marker))
         && let Some(tree) = script::javascript(source)
     {
-        javascript_trees(source, &tree, outcome);
+        string_table = javascript_trees(source, &tree, outcome);
+    }
+    for (index, layer) in js_confuser::layers(source, string_table.as_deref())
+        .into_iter()
+        .enumerate()
+    {
+        outcome.push(
+            format!("{}/layer-{index}.js", layer.chain.join("/")),
+            layer.method,
+            layer.text.into_bytes(),
+        );
     }
     if source.contains("b32decode")
         && let Some(tree) = script::python(source)
@@ -508,14 +522,20 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
     }
 }
 
-/// The reconstructors over a JavaScript syntax tree.
+/// The reconstructors over a JavaScript syntax tree. Returns the
+/// obfuscator.io table reduction, for the stacked de-obfuscators to build on.
 #[cfg(feature = "script")]
-fn javascript_trees(source: &str, tree: &tree_sitter::Tree, outcome: &mut Outcome) {
-    if let Some(reduced) = js_string_table::decode(source, tree) {
+fn javascript_trees(
+    source: &str,
+    tree: &tree_sitter::Tree,
+    outcome: &mut Outcome,
+) -> Option<String> {
+    let reduced = js_string_table::decode(source, tree);
+    if let Some(reduced) = &reduced {
         outcome.push(
             "js-constant-string-table/source.js".to_string(),
             "js-constant-string-table",
-            reduced.into_bytes(),
+            reduced.clone().into_bytes(),
         );
     }
     for command in js_xor_command::decode(source, tree) {
@@ -541,6 +561,7 @@ fn javascript_trees(source: &str, tree: &tree_sitter::Tree, outcome: &mut Outcom
             module.into_bytes(),
         );
     }
+    reduced
 }
 
 /// The installer bundles: PyInstaller archives and Nuitka one-file payloads.
