@@ -575,6 +575,17 @@ fn timing() {
             secs * 1e3,
             data.len() as f64 / secs / 1_048_576.0
         );
+        // The whole stacking driver: gates, `Function(` scan, tables.
+        if let Ok(text) = std::str::from_utf8(&data) {
+            let start = std::time::Instant::now();
+            let found = layers(text, None).len();
+            let secs = start.elapsed().as_secs_f64();
+            println!(
+                "  layers: {:.2} ms, {:.0} MiB/s, {found} layers",
+                secs * 1e3,
+                data.len() as f64 / secs / 1_048_576.0
+            );
+        }
     }
 }
 

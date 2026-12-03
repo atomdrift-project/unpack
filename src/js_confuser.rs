@@ -66,9 +66,9 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         return None;
     }
     let lz = memmem::find(source, b"decompressFromUTF16").is_some();
-    let base91 = has_base91_runtime(source);
-    let lzw = has_lzw_runtime(source);
-    if !lz && !base91 && !lzw && !has_alphabet_literal(source) {
+    // basE91 needs its alphabet as a literal (a shuffled 91-character set);
+    // the decoder's `8191`/`88` constants alone are in every Unicode table.
+    if !lz && !has_lzw_runtime(source) && !has_alphabet_literal(source) {
         return None;
     }
     let source = std::str::from_utf8(source).ok()?;
@@ -369,16 +369,6 @@ fn string_table_of(text: &str) -> Option<String> {
     }
     let tree = crate::script::javascript(text)?;
     crate::js_string_table::decode(text, &tree)
-}
-
-/// The basE91 decoder: `n += (v & 8191) > 88 ? 13 : 14`. js-confuser may hoist
-/// the constants into a numeric table, so either spelling of 8191 counts, and
-/// an alphabet literal must also be present (checked after lexing).
-fn has_base91_runtime(source: &[u8]) -> bool {
-    let mask = memmem::find(source, b"8191").is_some()
-        || memmem::find(source, b"0x1fff").is_some()
-        || memmem::find(source, b"0x1FFF").is_some();
-    mask && (memmem::find(source, b"88").is_some() || memmem::find(source, b"0x58").is_some())
 }
 
 /// String, and template literal bodies in source order, escapes decoded.
