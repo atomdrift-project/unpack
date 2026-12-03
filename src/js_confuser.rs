@@ -99,18 +99,19 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
     let (mut decoded, mut readable, mut size) = (0, 0, 0);
-    for (piece, from_blob) in &pieces {
-        let (text, was_decoded) = match decode_any(piece, &alphabets, &mut work) {
-            Some(text) => (text, true),
-            None if *from_blob => (piece.clone(), true),
+    for (piece, from_blob) in pieces {
+        // A blob's pieces are decoded already; a plain literal counts only
+        // if an alphabet decodes it.
+        let text = match decode_any(&piece, &alphabets, &mut work) {
+            Some(text) => text,
+            None if from_blob => piece,
             None => continue,
         };
-        if !was_decoded || text.chars().count() < 2 || !seen.insert(text.clone()) {
+        if text.chars().nth(1).is_none() || !seen.insert(text.clone()) {
             continue;
         }
         decoded += 1;
-        if programs.len() < MAX_PROGRAMS && text.len() >= MIN_PROGRAM && looks_like_program(&text)
-        {
+        if programs.len() < MAX_PROGRAMS && text.len() >= MIN_PROGRAM && looks_like_program(&text) {
             programs.push(text.clone());
         }
         if !readable_text(&text) {
@@ -268,27 +269,20 @@ pub fn layers(source: &str, string_table: Option<&str>) -> Vec<Layer> {
             });
         }
     } else {
-        stack.expand(source, &[], false);
+        stack.confuser(source, &[]);
+        stack.bodies(source, &[]);
     }
     while let Some(item) = stack.queue.pop_front() {
-        let table = if item.reduced {
-            None
-        } else {
-            string_table_of(&item.text)
-        };
-        match table {
-            Some(table) => stack.emit(&item.chain, "js-constant-string-table", 0, table, false),
-            None => stack.expand(&item.text, &item.chain, item.reduced),
+        // Reduced output has nothing left for either reduction to find.
+        if !item.reduced {
+            match string_table_of(&item.text) {
+                Some(table) => {
+                    stack.emit(&item.chain, "js-constant-string-table", 0, table, false);
+                }
+                None => stack.confuser(&item.text, &item.chain),
+            }
         }
-        for body in function_bodies(&item.text) {
-            stack.emit(
-                &item.chain,
-                "js-function-body",
-                body.offset,
-                body.text,
-                false,
-            );
-        }
+        stack.bodies(&item.text, &item.chain);
     }
     stack.out
 }
@@ -310,18 +304,20 @@ struct Stack {
 }
 
 impl Stack {
-    /// Recover the js-confuser layers and `Function` bodies of `text`.
-    fn expand(&mut self, text: &str, chain: &[&'static str], reduced: bool) {
-        if !reduced && let Some(found) = recover(text.as_bytes()) {
+    /// Recover the js-confuser constants of `text` and the programs among
+    /// its decoded strings.
+    fn confuser(&mut self, text: &str, chain: &[&'static str]) {
+        if let Some(found) = recover(text.as_bytes()) {
             self.emit(chain, "js-confuser-strings", 0, found.source, true);
             for program in found.programs {
                 self.emit(chain, "js-confuser-program", 0, program, false);
             }
         }
-        if chain.is_empty() {
-            for body in function_bodies(text) {
-                self.emit(chain, "js-function-body", body.offset, body.text, false);
-            }
+    }
+
+    fn bodies(&mut self, text: &str, chain: &[&'static str]) {
+        for body in function_bodies(text) {
+            self.emit(chain, "js-function-body", body.offset, body.text, false);
         }
     }
 
@@ -474,7 +470,7 @@ fn ascii_mask(text: &str) -> Option<u128> {
 }
 
 /// The most readable decoding of `text` under any alphabet that covers it.
-/// A long literal is scored on its first [`PROBE`] characters under each
+/// A long literal is scored on its first `PROBE` characters under each
 /// alphabet and decoded in full only under the best, so a megabyte-sized
 /// concealed stage costs one decode, not one per alphabet.
 fn decode_any(text: &str, alphabets: &[Alphabet], work: &mut usize) -> Option<String> {
@@ -600,12 +596,17 @@ fn looks_utf16_compressed(text: &str) -> bool {
 }
 
 /// `LZString.decompressFromUTF16`, bounded by `budget` output characters.
+/// The interpreter hands this any string, so a unit below the 32 offset
+/// fails rather than wraps.
 fn decompress_utf16(text: &str, budget: &mut usize) -> Option<String> {
-    let units: Vec<u32> = text.chars().map(|c| u32::from(c) - 32).collect();
+    let units = text
+        .chars()
+        .map(|c| u32::from(c).checked_sub(32))
+        .collect::<Option<Vec<_>>>()?;
     lz_decompress(&units, 16384, budget)
 }
 
-/// The LZString core decompressor over `bits_per_unit`-wide input units.
+/// The LZString core decompressor; `reset` is the top bit of an input unit.
 fn lz_decompress(units: &[u32], reset: u32, budget: &mut usize) -> Option<String> {
     struct Bits<'a> {
         units: &'a [u32],

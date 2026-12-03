@@ -316,10 +316,13 @@ mod tests {
         assert!(leaves(&t, 0, 0, &mut 256, &mut vec![]).is_none());
     }
     #[test]
-    #[ignore = "external independently recovered specimen"]
+    #[ignore = "needs a private sample: set MPRESS_SAMPLE"]
     fn supplied_mpress_resources_match_independent_recovery() {
         use sha2::{Digest, Sha256};
-        let input = std::fs::read(std::env::var("MPRESS_SAMPLE").unwrap()).unwrap();
+        let Ok(path) = std::env::var("MPRESS_SAMPLE") else {
+            return;
+        };
+        let input = std::fs::read(path).unwrap();
         let recovered = recover(&input).unwrap();
         let hashes: Vec<_> = recovered
             .iter()

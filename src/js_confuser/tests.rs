@@ -242,6 +242,8 @@ fn recovers_compressed_strings() {
         decompress_utf16(&blob, &mut budget).as_deref(),
         Some(joined.join("|").as_str())
     );
+    // A control character is below the 32 offset: rejected, not wrapped.
+    assert_eq!(decompress_utf16("\n\u{1}abc", &mut budget), None);
     let source = format!(
         "var LZString={{decompressFromUTF16:function(s){{return s}}}};\nvar a={};\nvar b={};\nvar c=LZString.decompressFromUTF16(b).split('|');\n{}",
         serde_json::to_string(&alphabet).unwrap(),
@@ -340,7 +342,10 @@ fn program(alphabet: &str) -> String {
          function __p_get(...args){{args[\"length\"]=1;if(typeof __p_cache[args[0]]===\"undefined\"){{return __p_cache[args[0]]=__p_decode(__p_array[args[0]])}}return __p_cache[args[0]]}}\n\
          var __p_cache={{}},__p_array=[{array}];\n\
          {uses}var split=\"child_\"+\"process\";\n{pad}",
-        dlr = (0..SECRETS.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+        dlr = (0..SECRETS.len())
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
         alphabet = serde_json::to_string(alphabet).unwrap(),
         array = encoded.join(","),
         pad = "/* padding */ var x = 1;\n".repeat(40),
@@ -353,7 +358,11 @@ fn reduces_accessor_calls_in_place() {
     let found = recover(program(&alphabet).as_bytes()).expect("reduced");
     for secret in SECRETS {
         let call = format!("sink({})", serde_json::to_string(secret).unwrap());
-        assert!(found.source.contains(&call), "{call} missing:\n{}", found.source);
+        assert!(
+            found.source.contains(&call),
+            "{call} missing:\n{}",
+            found.source
+        );
     }
     // String Splitting folded back.
     assert!(found.source.contains(r#"split="child_process""#));
@@ -371,7 +380,11 @@ fn index_accessor_arithmetic_is_evaluated() {
     );
     let found = recover(source.as_bytes()).expect("reduced");
     let first = serde_json::to_string(SECRETS[0]).unwrap();
-    assert!(found.source.contains(&format!("}}sink({first})}}")), "{}", found.source);
+    assert!(
+        found.source.contains(&format!("}}sink({first})}}")),
+        "{}",
+        found.source
+    );
 }
 
 #[test]
@@ -407,7 +420,11 @@ fn reduces_lzstring_tables_named_in_a_with_scope() {
         "// pad\n".repeat(200)
     );
     let found = recover(source.as_bytes()).expect("reduced");
-    assert!(found.source.contains(r#"require("child_process")"#), "{}", found.source);
+    assert!(
+        found.source.contains(r#"require("child_process")"#),
+        "{}",
+        found.source
+    );
 }
 
 #[test]
@@ -525,7 +542,11 @@ fn reduces_a_sample_excerpt() {
     // shuffled alphabet behind a `...varMask` accessor.
     let source = include_str!("../testdata/js-confuser/main-str-excerpt.js");
     let found = recover(source.as_bytes()).expect("reduced");
-    for want in [r#"sink("create")"#, r#"sink("platfo")"#, r#"sink("modifi")"#] {
+    for want in [
+        r#"sink("create")"#,
+        r#"sink("platfo")"#,
+        r#"sink("modifi")"#,
+    ] {
         assert!(found.source.contains(want), "{want} missing");
     }
     assert!(!found.source.contains("sink(__p_rN9C_MAIN_STR"));
@@ -607,7 +628,11 @@ fn diagnose() {
     }
     for (piece, decoded) in &pieces {
         if piece.len() > 100_000 {
-            println!("long literal {} decoded={decoded} program={}", piece.len(), looks_like_program(piece));
+            println!(
+                "long literal {} decoded={decoded} program={}",
+                piece.len(),
+                looks_like_program(piece)
+            );
         }
     }
     let found = recover(&data);

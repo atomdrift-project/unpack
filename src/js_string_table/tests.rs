@@ -387,6 +387,18 @@ fn rejects_lazy_decoder_lookalikes() {
         assert!(reduce(&changed).is_none(), "{from} -> {to}");
     }
 }
+/// Fails if the work started at `started` was not cheap. The slowest case
+/// takes ~0.7 s in a debug build sharing the CPU with the whole suite, so
+/// the ceiling leaves room for a loaded host while still catching a
+/// super-linear regression, which costs minutes on a maximal table.
+#[track_caller]
+fn assert_cheap(started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "took {elapsed:?}"
+    );
+}
 #[test]
 fn adversarial_tables_bail_out_cheaply() {
     // Truncated mid-table.
@@ -404,7 +416,7 @@ fn adversarial_tables_bail_out_cheaply() {
         .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
     let started = std::time::Instant::now();
     assert!(reduce(&huge).is_none());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_cheap(started);
     let mut bounded: Vec<String> = (0..MAX_TABLE - 30).map(|i| format!("'{i}x'")).collect();
     bounded.push("'x19'".into());
     let unreachable = LAZY
@@ -412,7 +424,7 @@ fn adversarial_tables_bail_out_cheaply() {
         .replace("(a1_0x5e,0x21)", "(a1_0x5e,-0x1)");
     let started = std::time::Instant::now();
     assert!(reduce(&unreachable).is_none());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_cheap(started);
     // More aliases than decoders are kept, each written once.
     let aliases: String = (0..=MAX_DECODERS)
         .map(|i| format!("var k{i}=a1_0x2f;k{i}=0;"))
@@ -422,7 +434,7 @@ fn adversarial_tables_bail_out_cheaply() {
     assert!(reduce(&flooded).is_none());
     let unwritten = flooded.replace("=0;", ";");
     assert!(reduce(&unwritten).is_none());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_cheap(started);
 }
 #[test]
 fn producer_text_gate_matches_minified_and_formatted_producers() {
