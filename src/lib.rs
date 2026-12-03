@@ -49,6 +49,7 @@ pub mod aes_payload;
 pub mod base85;
 pub mod batch_self_hex;
 pub mod cfml;
+pub mod donut;
 pub mod dos_word_xor;
 pub mod fragment_gcm_pe;
 pub mod hex_rc4_nextbyte;
@@ -88,6 +89,8 @@ pub mod pyinstaller;
 pub mod python_char_array;
 #[cfg(feature = "script")]
 pub mod python_encoded_command;
+#[cfg(feature = "script")]
+pub mod python_joined_payload;
 pub mod python_keyed_armor;
 pub mod rc4_pe_table;
 #[cfg(feature = "script")]
@@ -196,6 +199,22 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("pyinstaller", "modules and files of a PyInstaller bundle"),
     ("nuitka", "files of a Nuitka one-file bundle"),
+    (
+        "donut",
+        "the PE or script module in a Donut shellcode loader's Chaskey-encrypted instance",
+    ),
+    (
+        "donut/aplib",
+        "an aPLib-compressed module in a Donut shellcode loader",
+    ),
+    (
+        "donut/lznt1",
+        "an LZNT1-compressed module in a Donut shellcode loader",
+    ),
+    (
+        "donut-staging-url",
+        "the server a Donut shellcode loader fetches its module from",
+    ),
     ("dos-word-xor", "a DOS COM image behind a word-XOR stub"),
     ("dos-byte-xor", "a DOS COM image behind a byte-XOR stub"),
     (
@@ -265,6 +284,11 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "python-encoded-command",
         "a shell command Python decodes from constants and runs",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "python-joined-payload",
+        "a payload Python decodes (and inflates) from a string joined from literals",
     ),
 ];
 
@@ -376,6 +400,7 @@ impl Default for Options {
 pub fn try_all(data: &[u8], options: &Options) -> Outcome {
     let mut outcome = Outcome::default();
     pe(data, *options, &mut outcome);
+    shellcode(data, &mut outcome);
     macho(data, &mut outcome);
     script(data, &mut outcome);
     #[cfg(feature = "script")]
@@ -499,7 +524,8 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
             layer.text.into_bytes(),
         );
     }
-    if python_encoded_command::worth_parsing(source)
+    if (python_encoded_command::worth_parsing(source)
+        || python_joined_payload::worth_parsing(source))
         && let Some(tree) = script::python(source)
     {
         for command in python_encoded_command::decode(source, &tree) {
@@ -507,6 +533,14 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
                 format!("python-encoded-command/command-{}.sh", command.offset),
                 "python-encoded-command",
                 command.text.into_bytes(),
+            );
+        }
+        for payload in python_joined_payload::decode(source, &tree) {
+            let suffix = if payload.text { "py" } else { "bin" };
+            outcome.push(
+                format!("python-joined-payload/payload-{}.{suffix}", payload.offset),
+                "python-joined-payload",
+                payload.data,
             );
         }
     }
@@ -603,6 +637,37 @@ fn installers(data: &[u8], outcome: &mut Outcome) {
         for (name, bytes) in members {
             outcome.push(format!("nuitka/{name}"), "nuitka", bytes);
         }
+    }
+}
+
+/// The shellcode methods: the module of a Donut loader.
+fn shellcode(data: &[u8], outcome: &mut Outcome) {
+    match donut::recover(data) {
+        Ok(Some(loader)) => match loader.payload {
+            donut::Payload::Module {
+                kind,
+                compression,
+                data,
+                ..
+            } => {
+                let method = match compression {
+                    donut::Compression::None => "donut",
+                    donut::Compression::Aplib => "donut/aplib",
+                    donut::Compression::Lznt1 => "donut/lznt1",
+                };
+                outcome.push(format!("donut/module.{}", kind.extension()), method, data);
+            }
+            donut::Payload::Staged { server } => outcome.push(
+                "donut/staging-url.txt".to_string(),
+                "donut-staging-url",
+                server.into_bytes(),
+            ),
+        },
+        Ok(None) => {}
+        Err(reason) => outcome.failures.push(Failure {
+            method: "donut",
+            reason: reason.to_string(),
+        }),
     }
 }
 
