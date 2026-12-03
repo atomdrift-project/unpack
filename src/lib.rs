@@ -54,6 +54,8 @@ pub mod fragment_gcm_pe;
 pub mod hex_rc4_nextbyte;
 mod image;
 #[cfg(feature = "script")]
+pub mod js_confuser;
+#[cfg(feature = "script")]
 pub mod js_decimal_packer;
 #[cfg(feature = "script")]
 pub mod js_joined_module;
@@ -223,6 +225,11 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "powershell-literal-program",
         "PowerShell an offset-[char] loop rebuilds",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "js-confuser-strings",
+        "strings js-confuser concealed with basE91 or LZString",
     ),
     #[cfg(feature = "script")]
     (
@@ -459,6 +466,13 @@ fn pe(data: &[u8], options: Options, outcome: &mut Outcome) {
 /// of the input, made only when the markers they need are present.
 #[cfg(feature = "script")]
 fn scripts(data: &[u8], outcome: &mut Outcome) {
+    if let Some(found) = js_confuser::recover(data) {
+        outcome.push(
+            "js-confuser-strings/strings.js".to_string(),
+            "js-confuser-strings",
+            found.source.into_bytes(),
+        );
+    }
     let Ok(source) = std::str::from_utf8(data) else {
         return;
     };

@@ -1,0 +1,415 @@
+//! Recover the strings js-confuser conceals.
+//!
+//! js-confuser's String Concealing encodes each literal with basE91 under a
+//! shuffled 91-character alphabet that the output carries as a literal of
+//! its own; String Compression joins the literals with `|` and stores them as
+//! one `LZString.compressToUTF16` blob. Both leave a fixed runtime behind: the
+//! basE91 decoder's `8191`/`88` constants and LZString's
+//! `decompressFromUTF16`. This module looks for those markers with a few
+//! substring scans, then lexes the literals once, decodes the blobs and every
+//! literal its alphabet can decode, and reports the readable results as a
+//! JavaScript array. No JavaScript is executed and no control flow is
+//! resolved, so the strings come out in source order, not in use order.
+use memchr::memmem;
+use std::collections::HashSet;
+
+/// Largest source scanned. Electron stealer bundles reach ~12 MiB.
+const MAX_SOURCE: usize = 32 * 1024 * 1024;
+/// Smallest source worth scanning: the LZString runtime alone is ~4 KiB.
+const MIN_SOURCE: usize = 1024;
+const MAX_LITERALS: usize = 262_144;
+const MAX_ALPHABETS: usize = 256;
+/// Characters decoded across all alphabet trials.
+const MAX_WORK: usize = 64 * 1024 * 1024;
+/// Characters an LZString blob may expand to.
+const MAX_LZ_OUTPUT: usize = 16 * 1024 * 1024;
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+/// Readable recovered strings needed before anything is reported.
+const MIN_READABLE: usize = 8;
+const BASE91_LEN: usize = 91;
+
+/// Strings recovered from a js-confuser output.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recovered {
+    /// A JavaScript array literal of the recovered strings, one per line.
+    pub source: String,
+    /// How many strings came from a basE91 alphabet or an LZString blob.
+    pub decoded: usize,
+}
+
+/// The strings js-confuser concealed in `source`, or `None` when its runtime
+/// is absent or decoding yields too little readable text.
+pub fn recover(source: &[u8]) -> Option<Recovered> {
+    if !(MIN_SOURCE..=MAX_SOURCE).contains(&source.len()) {
+        return None;
+    }
+    let lz = memmem::find(source, b"decompressFromUTF16").is_some();
+    let base91 = has_base91_runtime(source);
+    if !lz && !base91 {
+        return None;
+    }
+    let source = std::str::from_utf8(source).ok()?;
+    let literals = literals(source);
+    let mut pieces: Vec<(String, bool)> = Vec::with_capacity(literals.len());
+    let mut lz_budget = MAX_LZ_OUTPUT;
+    for literal in literals {
+        if lz && looks_utf16_compressed(&literal) {
+            if let Some(text) = decompress_utf16(&literal, &mut lz_budget) {
+                pieces.extend(text.split('|').map(|piece| (piece.to_string(), true)));
+                continue;
+            }
+        }
+        pieces.push((literal, false));
+    }
+    let alphabets = alphabets(&pieces);
+    let mut work = MAX_WORK;
+    let mut seen = HashSet::new();
+    let mut lines = Vec::new();
+    let (mut decoded, mut readable, mut size) = (0, 0, 0);
+    for (piece, from_blob) in &pieces {
+        let (text, was_decoded) = match decode_any(piece, &alphabets, &mut work) {
+            Some(text) => (text, true),
+            None if *from_blob => (piece.clone(), true),
+            None => continue,
+        };
+        if !was_decoded || text.chars().count() < 2 || !seen.insert(text.clone()) {
+            continue;
+        }
+        decoded += 1;
+        if !readable_text(&text) {
+            continue;
+        }
+        readable += 1;
+        let line = serde_json::to_string(&text).ok()?;
+        size += line.len() + 2;
+        if size > MAX_OUTPUT {
+            break;
+        }
+        lines.push(line);
+    }
+    if readable < MIN_READABLE {
+        return None;
+    }
+    let mut out = String::from("// strings js-confuser concealed, recovered statically\n[\n");
+    for line in lines {
+        out.push_str(&line);
+        out.push_str(",\n");
+    }
+    out.push_str("]\n");
+    Some(Recovered {
+        source: out,
+        decoded,
+    })
+}
+
+/// The basE91 decoder: `n += (v & 8191) > 88 ? 13 : 14`. js-confuser may hoist
+/// the constants into a numeric table, so either spelling of 8191 counts, and
+/// an alphabet literal must also be present (checked after lexing).
+fn has_base91_runtime(source: &[u8]) -> bool {
+    let mask = memmem::find(source, b"8191").is_some()
+        || memmem::find(source, b"0x1fff").is_some()
+        || memmem::find(source, b"0x1FFF").is_some();
+    mask && (memmem::find(source, b"88").is_some() || memmem::find(source, b"0x58").is_some())
+}
+
+/// String, and template literal bodies in source order, escapes decoded.
+/// A literal broken by a raw newline, or one past the end of the source, is
+/// dropped; a regex literal containing a quote can desynchronize the lexer,
+/// which costs recall but never correctness of what is decoded.
+fn literals(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = bytes.get(i) {
+        match c {
+            b'"' | b'\'' | b'`' => {
+                let start = i + 1;
+                let mut j = start;
+                let mut closed = false;
+                while let Some(&d) = bytes.get(j) {
+                    if d == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if d == c {
+                        closed = true;
+                        break;
+                    }
+                    if d == b'\n' && c != b'`' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed && let Some(body) = source.get(start..j) {
+                    out.push(crate::script::decode_escapes(body));
+                    if out.len() >= MAX_LITERALS {
+                        break;
+                    }
+                }
+                i = j + 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i = memchr::memchr(b'\n', bytes.get(i..).unwrap_or_default())
+                    .map_or(bytes.len(), |n| i + n);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = memmem::find(bytes.get(i + 2..).unwrap_or_default(), b"*/")
+                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// A basE91 alphabet: an index for each of 91 distinct printable ASCII
+/// characters, and the set of those characters as a bit mask.
+struct Alphabet {
+    index: [u8; 128],
+    mask: u128,
+}
+
+fn alphabet(text: &str) -> Option<Alphabet> {
+    if text.len() != BASE91_LEN {
+        return None;
+    }
+    let mut index = [u8::MAX; 128];
+    let mut mask = 0u128;
+    for (position, byte) in text.bytes().enumerate() {
+        if !(0x20..0x7f).contains(&byte) || mask & (1 << byte) != 0 {
+            return None;
+        }
+        mask |= 1 << byte;
+        *index.get_mut(usize::from(byte))? = u8::try_from(position).ok()?;
+    }
+    Some(Alphabet { index, mask })
+}
+
+fn alphabets(pieces: &[(String, bool)]) -> Vec<Alphabet> {
+    let mut seen = HashSet::new();
+    pieces
+        .iter()
+        .filter(|(text, _)| text.len() == BASE91_LEN && seen.insert(text.as_str()))
+        .filter_map(|(text, _)| alphabet(text))
+        .take(MAX_ALPHABETS)
+        .collect()
+}
+
+fn ascii_mask(text: &str) -> Option<u128> {
+    text.bytes()
+        .try_fold(0u128, |mask, b| (b < 0x80).then(|| mask | (1 << b)))
+}
+
+/// The most readable decoding of `text` under any alphabet that covers it.
+fn decode_any(text: &str, alphabets: &[Alphabet], work: &mut usize) -> Option<String> {
+    if text.len() < 2 || text.len() == BASE91_LEN || alphabets.is_empty() {
+        return None;
+    }
+    let mask = ascii_mask(text)?;
+    let mut best: Option<(u32, String)> = None;
+    for alphabet in alphabets.iter().filter(|a| a.mask & mask == mask) {
+        *work = work.checked_sub(text.len())?;
+        let Ok(decoded) = String::from_utf8(base91(text.as_bytes(), alphabet)) else {
+            continue;
+        };
+        let score = printable_permille(&decoded);
+        if score >= 980 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, decoded));
+        }
+    }
+    best.map(|(_, decoded)| decoded)
+}
+
+/// basE91 decoding, as in js-confuser's runtime and the reference decoder.
+fn base91(text: &[u8], alphabet: &Alphabet) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 13 / 16 + 1);
+    let (mut bits, mut count, mut value): (u32, u32, Option<u32>) = (0, 0, None);
+    for &byte in text {
+        let Some(&digit) = alphabet.index.get(usize::from(byte)) else {
+            continue;
+        };
+        if digit == u8::MAX {
+            continue;
+        }
+        let digit = u32::from(digit);
+        match value.take() {
+            None => value = Some(digit),
+            Some(low) => {
+                let v = low + digit * 91;
+                bits |= v << count;
+                count += if v & 8191 > 88 { 13 } else { 14 };
+                loop {
+                    out.push(bits.to_le_bytes()[0]);
+                    bits >>= 8;
+                    count -= 8;
+                    if count <= 7 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(low) = value {
+        out.push((bits | low << count).to_le_bytes()[0]);
+    }
+    out
+}
+
+/// Printable ASCII and common whitespace, in thousandths of the characters.
+fn printable_permille(text: &str) -> u32 {
+    let (mut good, mut total) = (0u32, 0u32);
+    for c in text.chars() {
+        total += 1;
+        if (' '..='~').contains(&c) || matches!(c, '\n' | '\r' | '\t') {
+            good += 1;
+        }
+    }
+    (good * 1000).checked_div(total).unwrap_or(0)
+}
+
+/// Text a person would read: not a random identifier js-confuser emits as a
+/// decoy (mixed-case letters with digits and nothing else).
+fn readable_text(text: &str) -> bool {
+    let total = text.chars().count();
+    if total < 4 || text.contains('\r') && !text.contains('\n') {
+        return false;
+    }
+    // A wrong alphabet turns short literals into punctuation soup; text a
+    // program uses is mostly letters, digits and spaces.
+    let wordish = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .count();
+    if wordish * 10 < total * 6 {
+        return false;
+    }
+    // Short decodes under the wrong alphabet still pass the ratio; short
+    // real strings are words and path pieces.
+    if total < 6
+        && !(text.chars().any(|c| c.is_ascii_lowercase())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " ._-/\\".contains(c)))
+    {
+        return false;
+    }
+    let alnum = text.chars().all(|c| c.is_ascii_alphanumeric());
+    let digit = text.chars().any(|c| c.is_ascii_digit());
+    let upper = text.chars().any(|c| c.is_ascii_uppercase());
+    let lower = text.chars().any(|c| c.is_ascii_lowercase());
+    !(alnum && upper && lower && (digit || text.len() > 12))
+}
+
+/// `LZString.compressToUTF16` output: every unit is 32 plus a 15-bit value,
+/// and enough of them sit above Latin-1 that this is not ordinary text.
+fn looks_utf16_compressed(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut wide = 0usize;
+    for c in text.chars() {
+        let code = u32::from(c);
+        if !(0x20..0x20 + 0x8000).contains(&code) {
+            return false;
+        }
+        total += 1;
+        wide += usize::from(code > 0xff);
+    }
+    total >= 32 && wide * 3 >= total
+}
+
+/// `LZString.decompressFromUTF16`, bounded by `budget` output characters.
+fn decompress_utf16(text: &str, budget: &mut usize) -> Option<String> {
+    let units: Vec<u32> = text.chars().map(|c| u32::from(c) - 32).collect();
+    lz_decompress(&units, 16384, budget)
+}
+
+/// The LZString core decompressor over `bits_per_unit`-wide input units.
+fn lz_decompress(units: &[u32], reset: u32, budget: &mut usize) -> Option<String> {
+    struct Bits<'a> {
+        units: &'a [u32],
+        value: u32,
+        position: u32,
+        index: usize,
+        reset: u32,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: u32) -> Option<u32> {
+            let mut out = 0u32;
+            for power in 0..n {
+                let bit = self.value & self.position;
+                self.position >>= 1;
+                if self.position == 0 {
+                    self.position = self.reset;
+                    self.value = *self.units.get(self.index)?;
+                    self.index += 1;
+                }
+                if bit != 0 {
+                    out |= 1 << power;
+                }
+            }
+            Some(out)
+        }
+    }
+    let mut bits = Bits {
+        units,
+        value: *units.first()?,
+        position: reset,
+        index: 1,
+        reset,
+    };
+    let entry = |code: u32| char::from_u32(code).map(String::from);
+    let mut dictionary: Vec<String> = vec![String::new(); 3];
+    let first = match bits.read(2)? {
+        0 => entry(bits.read(8)?)?,
+        1 => entry(bits.read(16)?)?,
+        _ => return Some(String::new()),
+    };
+    dictionary.push(first.clone());
+    let mut w = first.clone();
+    let mut result = first;
+    let (mut enlarge, mut num_bits) = (4u32, 3u32);
+    loop {
+        let mut code = bits.read(num_bits)?;
+        match code {
+            0 | 1 => {
+                let c = entry(bits.read(if code == 0 { 8 } else { 16 })?)?;
+                dictionary.push(c);
+                code = u32::try_from(dictionary.len() - 1).ok()?;
+                enlarge = enlarge.checked_sub(1)?;
+            }
+            2 => return Some(result),
+            _ => {}
+        }
+        if enlarge == 0 {
+            enlarge = 1u32.checked_shl(num_bits)?;
+            num_bits += 1;
+        }
+        let code = usize::try_from(code).ok()?;
+        let current = match dictionary.get(code) {
+            Some(known) => known.clone(),
+            None if code == dictionary.len() => {
+                let mut next = w.clone();
+                next.push(w.chars().next()?);
+                next
+            }
+            None => return None,
+        };
+        *budget = budget.checked_sub(current.len())?;
+        result.push_str(&current);
+        let mut added = w;
+        added.push(current.chars().next()?);
+        dictionary.push(added);
+        enlarge = enlarge.checked_sub(1)?;
+        w = current;
+        if enlarge == 0 {
+            enlarge = 1u32.checked_shl(num_bits)?;
+            num_bits += 1;
+        }
+        if num_bits > 24 {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
