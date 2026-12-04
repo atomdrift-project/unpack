@@ -68,6 +68,8 @@ pub mod js_string_table;
 pub mod js_xor_command;
 #[cfg(feature = "script")]
 pub mod literal_program;
+#[cfg(feature = "script")]
+pub mod lua_constants;
 pub mod macho_chacha;
 pub mod macho_hex_scripts;
 pub mod macho_integer_tables;
@@ -279,6 +281,11 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "scrypt/aes-256-cbc",
         "JavaScript an imported module decrypts with scrypt and AES-256-CBC",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "lua-constant-strings",
+        "Lua with folded constants and Prometheus-encrypted strings recovered",
     ),
     #[cfg(feature = "script")]
     (
@@ -522,6 +529,16 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
             format!("{}/layer-{index}.js", layer.chain.join("/")),
             layer.method,
             layer.text.into_bytes(),
+        );
+    }
+    if lua_constants::worth_parsing(source)
+        && let Some(tree) = script::lua(source)
+        && let Some(recovered) = lua_constants::decode(source, &tree)
+    {
+        outcome.push(
+            "lua-constant-strings/source.lua".to_string(),
+            "lua-constant-strings",
+            recovered.into_bytes(),
         );
     }
     if (python_encoded_command::worth_parsing(source)

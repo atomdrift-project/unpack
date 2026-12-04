@@ -27,7 +27,7 @@ Every method recognizes its own container, so `try_all` needs no file
 identification; a caller that knows the type can call one method directly.
 Nothing here decides whether a result is malicious.
 
-The JavaScript and Python reconstructors sit behind the `script` feature
+The JavaScript, Lua and Python reconstructors sit behind the `script` feature
 (on by default), which adds tree-sitter. They take the caller's syntax tree,
 so a caller that already parsed the file does not parse it again:
 

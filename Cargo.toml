@@ -53,6 +53,7 @@ tracing = "0.1"
 # the tree filefacts already built.
 tree-sitter = { version = "0.28", optional = true }
 tree-sitter-javascript = { version = "0.25", optional = true }
+tree-sitter-lua = { version = "0.5", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }
 xz2 = "0.1"
 zstd = "0.14"
@@ -65,13 +66,14 @@ anyhow = "1"
 # `default-features = false`.
 default = ["cli", "script"]
 cli = ["dep:serde_json"]
-# Reconstructors that read JavaScript and Python syntax trees.
+# Reconstructors that read JavaScript, Lua and Python syntax trees.
 script = [
     "dep:data-encoding",
     "dep:scrypt",
     "dep:serde_json",
     "dep:tree-sitter",
     "dep:tree-sitter-javascript",
+    "dep:tree-sitter-lua",
     "dep:tree-sitter-python",
 ]
 

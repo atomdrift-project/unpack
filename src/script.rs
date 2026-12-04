@@ -79,6 +79,11 @@ pub(crate) fn javascript(source: &str) -> Option<Tree> {
     parse(source, &tree_sitter_javascript::LANGUAGE.into())
 }
 
+/// A Lua syntax tree for `source`, at most [`MAX_SOURCE`] bytes.
+pub(crate) fn lua(source: &str) -> Option<Tree> {
+    parse(source, &tree_sitter_lua::LANGUAGE.into())
+}
+
 /// A Python syntax tree for `source`, at most [`MAX_SOURCE`] bytes.
 pub(crate) fn python(source: &str) -> Option<Tree> {
     parse(source, &tree_sitter_python::LANGUAGE.into())
