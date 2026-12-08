@@ -82,6 +82,8 @@ pub mod node_sea;
 pub mod nrv32;
 pub mod nrv8;
 pub mod nuitka;
+pub mod pe_shellcode_stage;
+pub mod pkg_distribution;
 pub mod powershell_literals;
 pub mod powershell_payloads;
 mod primitives;
@@ -95,9 +97,12 @@ pub mod python_encoded_command;
 pub mod python_joined_payload;
 pub mod python_keyed_armor;
 pub mod rc4_pe_table;
+pub mod rfc5545;
 #[cfg(feature = "script")]
 mod script;
 pub mod skc3_pe;
+#[cfg(test)]
+mod test_corpus;
 pub mod upx;
 
 /// Every method [`try_all`] runs: its name in [`Unpacked::method`] and what
@@ -137,6 +142,18 @@ pub const METHODS: &[(&str, &str)] = &[
         "PowerShell in the RC4 resources of a PowerShell-to-EXE stub",
     ),
     (
+        "pe-shellcode-stage",
+        "an x86-64 shellcode stage decrypted by a self-modifying call/pop rolling-XOR stub in a PE data section",
+    ),
+    (
+        "pe-shellcode-stage/stack-xor",
+        "an inner shellcode or PE payload decrypted by a stack-key repeating-XOR stage",
+    ),
+    (
+        "shellcode-stack-xor",
+        "a shellcode or PE payload decrypted by a standalone stack-key repeating-XOR stub",
+    ),
+    (
         "integer-sub-xor",
         "text in x86-64 Mach-O subtract/XOR integer tables",
     ),
@@ -167,6 +184,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("media-base64-pe", "a PE stored as one Base64 run"),
     ("media-xor-pe", "a PE under a single-byte XOR key"),
+    (
+        "rfc5545-unfold",
+        "an iCalendar or vCard document with folded content lines joined",
+    ),
+    (
+        "pkg-distribution-script",
+        "an inline JavaScript block inside a macOS .pkg Distribution XML",
+    ),
     (
         "mime-base64",
         "ZIP, PE and ELF attachments of a MIME message",
@@ -502,6 +527,22 @@ fn pe(data: &[u8], options: Options, outcome: &mut Outcome) {
             script.data,
         );
     }
+
+    for (idx, stage) in pe_shellcode_stage::recover_from_pe(data)
+        .into_iter()
+        .enumerate()
+    {
+        let suffix = if stage.data.starts_with(b"MZ") {
+            "exe"
+        } else {
+            "bin"
+        };
+        outcome.push(
+            format!("pe-shellcode-stage/stage-{idx}-{:x}.{suffix}", stage.offset),
+            stage.method,
+            stage.data,
+        );
+    }
 }
 
 /// The script reconstructors. Those that walk a syntax tree get one parse
@@ -686,6 +727,22 @@ fn shellcode(data: &[u8], outcome: &mut Outcome) {
             reason: reason.to_string(),
         }),
     }
+
+    for (idx, stage) in pe_shellcode_stage::recover_from_shellcode(data)
+        .into_iter()
+        .enumerate()
+    {
+        let suffix = if stage.data.starts_with(b"MZ") {
+            "exe"
+        } else {
+            "bin"
+        };
+        outcome.push(
+            format!("{}/stage-{idx}.{suffix}", stage.method),
+            stage.method,
+            stage.data,
+        );
+    }
 }
 
 /// The DOS and template methods: COM decoder stubs and encrypted ColdFusion
@@ -798,6 +855,20 @@ fn script(data: &[u8], outcome: &mut Outcome) {
             format!("mime/attachment-{}.{suffix}", attachment.offset),
             "mime-base64",
             attachment.data,
+        );
+    }
+    if let Some(unfolded) = rfc5545::unfold(data) {
+        outcome.push(
+            format!("rfc5545/unfolded.{}", unfolded.kind.extension()),
+            "rfc5545-unfold",
+            unfolded.data,
+        );
+    }
+    for block in pkg_distribution::extract(data) {
+        outcome.push(
+            format!("pkg-distribution/script-{}.js", block.offset),
+            "pkg-distribution-script",
+            block.data,
         );
     }
     let images = [
