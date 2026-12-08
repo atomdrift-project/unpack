@@ -7,6 +7,9 @@ use tree_sitter::{Node, Tree};
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 1_000_000;
 const PREFIX: &str = "data:text/javascript;base64,";
+const MIN_DECODED_BYTES: usize = 64;
+// 64 bytes in standard base64 requires at least 86 non-padding chars (88 with padding).
+const MIN_BASE64_LEN: usize = 86;
 fn text<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
     s.get(n.byte_range())
 }
@@ -14,14 +17,79 @@ fn children(n: Node<'_>) -> Vec<Node<'_>> {
     let mut c = n.walk();
     n.named_children(&mut c).collect()
 }
-fn literal(n: Node<'_>, s: &str) -> Option<String> {
+fn single_named_child(n: Node<'_>) -> Option<Node<'_>> {
+    (n.named_child_count() == 1)
+        .then(|| n.named_child(0))
+        .flatten()
+}
+fn literal_str<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
     if n.kind() != "string" {
         return None;
     }
     let raw = text(n, s)?;
     let body = raw.get(1..raw.len().checked_sub(1)?)?;
     // Base64 and this data-URL prefix need no escapes. Decline other syntax.
-    (!body.contains('\\')).then(|| body.to_owned())
+    (!body.contains('\\')).then_some(body)
+}
+fn literal(n: Node<'_>, s: &str) -> Option<String> {
+    literal_str(n, s).map(str::to_owned)
+}
+struct ConstArray<'t> {
+    decl_end: usize,
+    scope_start: usize,
+    scope_end: usize,
+    array: Node<'t>,
+}
+struct ImportCandidate<'s, 't> {
+    call_start: usize,
+    object: Node<'t>,
+    name: &'s str,
+}
+fn import_join_target<'s, 't>(call: Node<'t>, s: &'s str) -> Option<(Node<'t>, &'s str)> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let expr = single_named_child(arguments)?;
+    if expr.kind() != "binary_expression" {
+        return None;
+    }
+    if expr
+        .child_by_field_name("operator")
+        .and_then(|n| text(n, s))
+        != Some("+")
+    {
+        return None;
+    }
+    let left = expr.child_by_field_name("left")?;
+    if literal_str(left, s) != Some(PREFIX) {
+        return None;
+    }
+    let join = expr.child_by_field_name("right")?;
+    if join.kind() != "call_expression" {
+        return None;
+    }
+    let member = join.child_by_field_name("function")?;
+    if member.kind() != "member_expression"
+        || member.child_by_field_name("optional_chain").is_some()
+    {
+        return None;
+    }
+    if member
+        .child_by_field_name("property")
+        .and_then(|n| text(n, s))
+        != Some("join")
+    {
+        return None;
+    }
+    let object = member.child_by_field_name("object")?;
+    if object.kind() != "identifier" {
+        return None;
+    }
+    let joinargs = join.child_by_field_name("arguments")?;
+    let only = single_named_child(joinargs)?;
+    if literal_str(only, s) != Some("") {
+        return None;
+    }
+    let name = text(object, s)?;
+    Some((object, name))
 }
 /// JavaScript modules a `source` (at most 4 MiB, parsed into `tree`)
 /// imports as `data:text/javascript;base64,` URLs joined from a literal
@@ -32,176 +100,184 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<(u64, String)> {
     if s.len() > MAX_SOURCE || !s.contains(PREFIX) || !s.contains("join") {
         return vec![];
     }
-    let nodes = bounded_nodes(tree.root_node());
-    // Code a direct `eval` or a `with` block runs can write any array
-    // without naming it in the syntax tree.
-    if nodes.iter().any(|n| {
-        n.kind() == "with_statement"
-            || n.kind() == "call_expression"
-                && n.child_by_field_name("function")
-                    .is_some_and(|f| f.kind() == "identifier" && text(f, s) == Some("eval"))
-    }) {
+    let lang = tree.language();
+    let with_statement_id = lang.id_for_node_kind("with_statement", true);
+    let call_expression_id = lang.id_for_node_kind("call_expression", true);
+    let lexical_declaration_id = lang.id_for_node_kind("lexical_declaration", true);
+    let variable_declarator_id = lang.id_for_node_kind("variable_declarator", true);
+    let identifier_id = lang.id_for_node_kind("identifier", true);
+    let shorthand_prop_id = lang.id_for_node_kind("shorthand_property_identifier", true);
+    let shorthand_pattern_id = lang.id_for_node_kind("shorthand_property_identifier_pattern", true);
+    let array_id = lang.id_for_node_kind("array", true);
+    let import_id = lang.id_for_node_kind("import", true);
+
+    // Single pass: enforce MAX_NODES, reject direct `eval`/`with`, count
+    // identifier uses by name, and record `const` array declarations with
+    // their enclosing scope plus candidate `import(PREFIX + id.join(''))` calls.
+    let mut visited = 0usize;
+    let mut ancestors: Vec<Node<'_>> = Vec::with_capacity(64);
+    let mut uses: HashMap<&str, u8> = HashMap::new();
+    let mut decls: HashMap<&str, ConstArray<'_>> = HashMap::new();
+    let mut imports: Vec<ImportCandidate<'_, '_>> = Vec::new();
+    let mut cursor = tree.root_node().walk();
+    let mut child_cursor = tree.walk();
+
+    'walk: loop {
+        visited += 1;
+        if visited > MAX_NODES {
+            return vec![];
+        }
+        let n = cursor.node();
+        if n.is_named() {
+            let kind = n.kind_id();
+            if kind == with_statement_id {
+                // Code a direct `eval` or a `with` block runs can write any
+                // array without naming it in the syntax tree.
+                return vec![];
+            } else if kind == identifier_id
+                || kind == shorthand_prop_id
+                || kind == shorthand_pattern_id
+            {
+                if let Some(name) = text(n, s) {
+                    let count = uses.entry(name).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            } else if kind == call_expression_id {
+                if let Some(function) = n.child_by_field_name("function") {
+                    let fkind = function.kind_id();
+                    if fkind == identifier_id && text(function, s) == Some("eval") {
+                        return vec![];
+                    }
+                    if ((import_id != 0 && fkind == import_id)
+                        || (import_id == 0 && function.kind() == "import"))
+                        && let Some((object, name)) = import_join_target(n, s)
+                    {
+                        imports.push(ImportCandidate {
+                            call_start: n.start_byte(),
+                            object,
+                            name,
+                        });
+                    }
+                }
+            } else if kind == lexical_declaration_id
+                && n.child_by_field_name("kind").and_then(|k| text(k, s)) == Some("const")
+                && let Some(&scope) = ancestors.last()
+            {
+                for decl in n.named_children(&mut child_cursor) {
+                    if decl.kind_id() != variable_declarator_id {
+                        continue;
+                    }
+                    let Some(binding) = decl.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let bkind = binding.kind_id();
+                    if bkind != identifier_id
+                        && bkind != shorthand_prop_id
+                        && bkind != shorthand_pattern_id
+                    {
+                        continue;
+                    }
+                    let Some(name) = text(binding, s) else {
+                        continue;
+                    };
+                    let Some(array) = decl.child_by_field_name("value") else {
+                        continue;
+                    };
+                    if array.kind_id() != array_id {
+                        continue;
+                    }
+                    // An array of unescaped string literals holding >= 86 base64
+                    // bytes occupies at least `[` + quotes + 86 + `]` = 90 bytes.
+                    if array.end_byte().saturating_sub(array.start_byte()) < MIN_BASE64_LEN + 4 {
+                        continue;
+                    }
+                    decls.insert(
+                        name,
+                        ConstArray {
+                            decl_end: decl.end_byte(),
+                            scope_start: scope.start_byte(),
+                            scope_end: scope.end_byte(),
+                            array,
+                        },
+                    );
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            ancestors.push(n);
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            ancestors.pop();
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    if decls.is_empty() {
         return vec![];
     }
-    // Every identifier use by name and every named node's parent, gathered
-    // once at the first candidate: scanning the tree per import call, or
-    // `Node::parent`, which searches down from the root, was quadratic.
-    type Index<'s, 't> = (HashMap<&'s str, Vec<Node<'t>>>, HashMap<usize, Node<'t>>);
-    let mut index: Option<Index<'_, '_>> = None;
+
     let mut out = Vec::new();
-    for n in nodes
-        .iter()
-        .copied()
-        .filter(|n| n.kind() == "call_expression")
+    for ImportCandidate {
+        call_start,
+        object,
+        name,
+    } in imports
     {
-        let Some(function) = n.child_by_field_name("function") else {
-            continue;
-        };
-        if function.kind() != "import" {
-            continue;
-        }
-        let Some(arguments) = n.child_by_field_name("arguments") else {
-            continue;
-        };
-        let &[expr] = children(arguments).as_slice() else {
-            continue;
-        };
-        if expr.kind() != "binary_expression" {
-            continue;
-        }
-        if expr
-            .child_by_field_name("operator")
-            .and_then(|n| text(n, s))
-            != Some("+")
-        {
-            continue;
-        }
-        let Some(left) = expr.child_by_field_name("left") else {
-            continue;
-        };
-        if literal(left, s).as_deref() != Some(PREFIX) {
-            continue;
-        }
-        let Some(join) = expr.child_by_field_name("right") else {
-            continue;
-        };
-        if join.kind() != "call_expression" {
-            continue;
-        }
-        let Some(member) = join.child_by_field_name("function") else {
-            continue;
-        };
-        if member.kind() != "member_expression"
-            || member.child_by_field_name("optional_chain").is_some()
-        {
-            continue;
-        }
-        if member
-            .child_by_field_name("property")
-            .and_then(|n| text(n, s))
-            != Some("join")
-        {
-            continue;
-        }
-        let Some(object) = member.child_by_field_name("object") else {
-            continue;
-        };
-        if object.kind() != "identifier" {
-            continue;
-        }
-        let Some(joinargs) = join.child_by_field_name("arguments") else {
-            continue;
-        };
-        if !matches!(children(joinargs).as_slice(), &[only] if literal(only, s).as_deref() == Some(""))
-        {
-            continue;
-        }
-        let Some(name) = text(object, s) else {
-            continue;
-        };
         // Exactly two uses: a const declaration and this join. This deliberately
         // rejects aliases, mutations, shorthand escapes, shadow declarations,
         // deferred mutable arrays and other reads regardless of source order.
-        let (uses, parents) = index.get_or_insert_with(|| {
-            let mut uses: HashMap<&str, Vec<Node<'_>>> = HashMap::new();
-            let mut parents = HashMap::new();
-            let mut cursor = tree.walk();
-            for &n in &nodes {
-                for child in n.named_children(&mut cursor) {
-                    parents.insert(child.id(), n);
-                }
-                if matches!(
-                    n.kind(),
-                    "identifier"
-                        | "shorthand_property_identifier"
-                        | "shorthand_property_identifier_pattern"
-                ) && let Some(name) = text(n, s)
-                {
-                    uses.entry(name).or_default().push(n);
-                }
-            }
-            (uses, parents)
-        });
-        let refs = uses.get(name).map_or(&[][..], Vec::as_slice);
-        if refs.len() != 2 {
-            continue;
-        }
-        let Some(binding) = refs.iter().copied().find(|r| r.id() != object.id()) else {
+        let Some(decl) = decls.get(name) else {
             continue;
         };
-        let Some(&decl) = parents.get(&binding.id()) else {
-            continue;
-        };
-        if decl.kind() != "variable_declarator" || decl.child_by_field_name("name") != Some(binding)
-        {
-            continue;
-        }
-        let Some(&statement) = parents.get(&decl.id()) else {
-            continue;
-        };
-        if statement.kind() != "lexical_declaration"
-            || statement
-                .child_by_field_name("kind")
-                .and_then(|n| text(n, s))
-                != Some("const")
-        {
+        if uses.get(name) != Some(&2) {
             continue;
         }
         // The join must be in the declaration's lexical scope, after its binding.
-        if object.start_byte() < decl.end_byte() {
+        if object.start_byte() < decl.decl_end {
             continue;
         }
-        let Some(&scope) = parents.get(&statement.id()) else {
+        if !(decl.scope_start <= object.start_byte() && object.end_byte() <= decl.scope_end) {
+            continue;
+        }
+        let count = decl.array.named_child_count();
+        if count == 0 || count > 4096 {
+            continue;
+        }
+        let mut encoded_len = 0usize;
+        let mut all_literal = true;
+        for item in decl.array.named_children(&mut child_cursor) {
+            let Some(part) = literal_str(item, s) else {
+                all_literal = false;
+                break;
+            };
+            encoded_len = encoded_len.saturating_add(part.len());
+            if encoded_len > 2 * 1024 * 1024 {
+                all_literal = false;
+                break;
+            }
+        }
+        if !all_literal || encoded_len < MIN_BASE64_LEN {
+            continue;
+        }
+        let mut encoded = String::with_capacity(encoded_len);
+        for item in decl.array.named_children(&mut child_cursor) {
+            if let Some(part) = literal_str(item, s) {
+                encoded.push_str(part);
+            }
+        }
+        let Ok(bytes) = STANDARD.decode(&encoded) else {
             continue;
         };
-        if !(scope.start_byte() <= object.start_byte() && object.end_byte() <= scope.end_byte()) {
-            continue;
-        }
-        let Some(array) = decl.child_by_field_name("value") else {
-            continue;
-        };
-        if array.kind() != "array" {
-            continue;
-        }
-        let items = children(array);
-        if items.is_empty() || items.len() > 4096 {
-            continue;
-        }
-        let Some(parts) = items
-            .into_iter()
-            .map(|v| literal(v, s))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let encoded = parts.concat();
-        if encoded.len() > 2 * 1024 * 1024 {
-            continue;
-        }
-        let Ok(bytes) = STANDARD.decode(encoded) else {
-            continue;
-        };
-        if bytes.len() < 64
+        if bytes.len() < MIN_DECODED_BYTES
             || bytes
                 .iter()
                 .any(|b| !matches!(*b, b'\t' | b'\r' | b'\n' | 32..=126))
@@ -212,7 +288,7 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<(u64, String)> {
             continue;
         };
         if !out.iter().any(|(_, existing)| existing == &decoded) {
-            out.push((u64::try_from(n.start_byte()).unwrap_or(u64::MAX), decoded));
+            out.push((u64::try_from(call_start).unwrap_or(u64::MAX), decoded));
         }
         if out.len() >= 4 {
             break;
