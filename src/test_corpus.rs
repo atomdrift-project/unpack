@@ -28,7 +28,11 @@ pub(crate) fn sample(rel: &str) -> Option<Vec<u8>> {
             return None;
         }
         Err(err) => {
-            let _ = writeln!(std::io::stderr(), "failed reading {}: {err}", path.display());
+            let _ = writeln!(
+                std::io::stderr(),
+                "failed reading {}: {err}",
+                path.display()
+            );
             return None;
         }
     };

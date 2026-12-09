@@ -1366,7 +1366,12 @@ mod tests {
         for (i, &ch) in xor_key.iter().enumerate() {
             stage2.extend_from_slice(&[0xC6, 0x45, (0xC0_u8).wrapping_add(i as u8), ch]);
         }
-        stage2.extend_from_slice(&[0xC6, 0x45, (0xC0_u8).wrapping_add(xor_key.len() as u8), 0x00]);
+        stage2.extend_from_slice(&[
+            0xC6,
+            0x45,
+            (0xC0_u8).wrapping_add(xor_key.len() as u8),
+            0x00,
+        ]);
         stage2.extend_from_slice(&[0x48, 0x8D, 0x4D, 0xC0, 0xC3]);
 
         // Stage 1 header using `al` key (`B0 3D`), `mov rcx, len`, `lea rsi, [rip+9]`,
