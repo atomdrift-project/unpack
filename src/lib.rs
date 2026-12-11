@@ -100,6 +100,7 @@ pub mod rc4_pe_table;
 pub mod rfc5545;
 #[cfg(feature = "script")]
 mod script;
+pub mod shortcut_command;
 pub mod skc3_pe;
 #[cfg(test)]
 mod test_corpus;
