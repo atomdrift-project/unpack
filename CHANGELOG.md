@@ -2,6 +2,12 @@
 
 All notable changes to unpack. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.0.0 (2026-12-16)
+
+### Features
+
+- Extract inline PowerShell, `-EncodedCommand`, and cmd.exe scripts from Windows shortcut arguments without executing anything.
+
 ## 0.1.0 (2026-12-08)
 
 ### Features
