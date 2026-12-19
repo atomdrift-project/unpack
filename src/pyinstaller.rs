@@ -147,7 +147,36 @@ pub struct MemoryStats {
 /// Quick check: does this byte slice contain a PyInstaller cookie?
 #[must_use]
 pub fn is_pyinstaller(data: &[u8]) -> bool {
-    memchr::memmem::rfind(data, MAGIC).is_some()
+    memchr::memmem::rfind(data, MAGIC).is_some() || unmarked_cookie(data).is_some()
+}
+
+/// The last 2.1+ cookie recognized by its layout instead of its magic, which
+/// a rebuilt bootloader can change. The archive is its entries, the TOC and
+/// the cookie, so its length is the TOC's offset plus the TOC's length plus
+/// the cookie's; the cookie also names the Python version and library.
+fn unmarked_cookie(data: &[u8]) -> Option<usize> {
+    memchr::memmem::rfind_iter(data, b"ython")
+        // The library name starts with `python`, `Python` or `libpython`.
+        .flat_map(|at| [1, 4].map(|before| at.checked_sub(COOKIE_V20 + before)))
+        .flatten()
+        .find(|&at| {
+            let field = |offset| {
+                let bytes = data.get(at + offset..)?.first_chunk::<4>()?;
+                usize::try_from(u32::from_be_bytes(*bytes)).ok()
+            };
+            let (Some(package), Some(toc), Some(toc_len), Some(version)) =
+                (field(8), field(12), field(16), field(20))
+            else {
+                return false;
+            };
+            toc_len > 0
+                && toc
+                    .checked_add(toc_len)
+                    .and_then(|n| n.checked_add(COOKIE_V21))
+                    == Some(package)
+                && package <= at + COOKIE_V21
+                && matches!(version, 20..=39 | 300..=399)
+        })
 }
 
 /// Decode every CArchive + PYZ entry into an in-memory [`Vec`].
@@ -156,12 +185,15 @@ pub fn is_pyinstaller(data: &[u8]) -> bool {
 ///
 /// # Errors
 ///
-/// [`Error::NotPyInstaller`] without a cookie, [`Error::Malformed`] for a
+/// [`Error::NotPyInstaller`] without a cookie; [`Error::Malformed`] for a
 /// structurally invalid archive or one that inflates past its bounds, and
 /// [`Error::Io`] when an entry fails to inflate.
 pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
-    let cookie_pos = memchr::memmem::rfind(data, MAGIC).ok_or(Error::NotPyInstaller)?;
-    let cookie = parse_cookie(data, cookie_pos)?;
+    // A stray copy of the magic must not hide a cookie without one.
+    let cookie = memchr::memmem::rfind(data, MAGIC)
+        .ok_or(Error::NotPyInstaller)
+        .and_then(|at| parse_cookie(data, at))
+        .or_else(|err| parse_cookie(data, unmarked_cookie(data).ok_or(err)?))?;
 
     let mut stats = MemoryStats {
         py_version: Some(cookie.py_version),
@@ -315,8 +347,9 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
         );
     }
 
-    // Patch bare pyc magic in already-emitted entries.
-    if let Some(magic) = pyc_magic {
+    // Patch bare pyc magic in already-emitted entries. A bundle without a PYZ
+    // never states it, but the cookie names the release it belongs to.
+    if let Some(magic) = pyc_magic.or_else(|| release_magic(cookie.py_version)) {
         for idx in bare_pyc_indices {
             if let Some(head) = stats
                 .entries
@@ -631,6 +664,27 @@ fn decompress_to_vec_with_cap(src: &[u8], compressed_flag: u8, cap: u64) -> Resu
     Ok(out)
 }
 
+/// The magic that starts every `.pyc` of a CPython release, from CPython's
+/// `importlib._bootstrap_external` table.
+fn release_magic(py_version: (u8, u8)) -> Option<[u8; 4]> {
+    let word: u16 = match py_version {
+        (2, 7) => 62211,
+        (3, 5) => 3351,
+        (3, 6) => 3379,
+        (3, 7) => 3394,
+        (3, 8) => 3413,
+        (3, 9) => 3425,
+        (3, 10) => 3439,
+        (3, 11) => 3495,
+        (3, 12) => 3531,
+        (3, 13) => 3571,
+        (3, 14) => 3627,
+        _ => return None,
+    };
+    let [low, high] = word.to_le_bytes();
+    Some([low, high, b'\r', b'\n'])
+}
+
 fn build_pyc(pyc_magic: Option<&[u8; 4]>, py_version: (u8, u8), body: &[u8]) -> Vec<u8> {
     let header = pyc_magic.copied().unwrap_or([0u8; 4]);
     // Header: magic(4) + flags-or-timestamp(4) + size-or-hash(0..8) + body.
@@ -667,6 +721,67 @@ mod tests {
         let mut data = vec![0u8; 256];
         data[100..108].copy_from_slice(MAGIC);
         assert!(is_pyinstaller(&data));
+    }
+
+    /// A host of `0x90` bytes with an archive of one script appended, its
+    /// cookie starting with `magic`.
+    fn bundle(magic: [u8; 8], library: &[u8]) -> Vec<u8> {
+        let word = |n: usize| u32::try_from(n).unwrap().to_be_bytes();
+        let body = b"script";
+        let name = b"main\0\0\0\0";
+        let mut toc = Vec::new();
+        toc.extend_from_slice(&word(18 + name.len()));
+        toc.extend_from_slice(&word(0));
+        toc.extend_from_slice(&word(body.len()));
+        toc.extend_from_slice(&word(body.len()));
+        toc.extend_from_slice(b"\0s");
+        toc.extend_from_slice(name);
+        let mut data = vec![0x90; 300];
+        data.extend_from_slice(body);
+        data.extend_from_slice(&toc);
+        data.extend_from_slice(&magic);
+        data.extend_from_slice(&word(body.len() + toc.len() + COOKIE_V21));
+        data.extend_from_slice(&word(body.len()));
+        data.extend_from_slice(&word(toc.len()));
+        data.extend_from_slice(&word(312));
+        let mut padded = [0u8; 64];
+        padded[..library.len()].copy_from_slice(library);
+        data.extend_from_slice(&padded);
+        data
+    }
+
+    #[test]
+    fn a_changed_magic_does_not_hide_the_archive() {
+        let entry_points = |data: &[u8]| extract_to_memory(data).unwrap().entry_points;
+        for library in [&b"python312.dll"[..], b"libpython3.12.so.1.0", b"Python"] {
+            let mut data = bundle(*b"XYZ\x01\x02\x03\x04\x05", library);
+            assert!(is_pyinstaller(&data));
+            assert_eq!(entry_points(&data), ["main"]);
+            // A signature after the archive, and a stray magic before it.
+            data.extend_from_slice(&[0xaa; 40]);
+            data[100..108].copy_from_slice(MAGIC);
+            assert_eq!(entry_points(&data), ["main"]);
+        }
+    }
+
+    #[test]
+    fn library_names_without_an_archive_are_not_cookies() {
+        let mut data = bundle(*b"XYZ\x01\x02\x03\x04\x05", b"python312.dll");
+        // The stated length no longer matches the TOC.
+        let length_at = data.len() - COOKIE_V21 + 11;
+        data[length_at] ^= 1;
+        assert!(!is_pyinstaller(&data));
+        assert!(matches!(
+            extract_to_memory(&data),
+            Err(Error::NotPyInstaller)
+        ));
+        for data in [
+            &b"python312.dll"[..],
+            b"ython",
+            &[b"python".as_slice(); 40].concat(),
+        ] {
+            assert!(!is_pyinstaller(data));
+        }
     }
 
     #[test]
@@ -738,6 +853,39 @@ mod tests {
         assert_eq!(inflate(b"abcd", 0, &mut total).unwrap(), b"abcd");
         assert_eq!(total, MAX_INFLATED_TOTAL);
         assert!(inflate(b"e", 0, &mut total).is_err());
+    }
+
+    /// Without a PYZ nothing in the archive states the pyc magic. Members used
+    /// to keep a zeroed header, which no reader takes for Python bytecode.
+    #[test]
+    fn archive_without_a_pyz_gets_its_release_magic() {
+        let body = b"\xe3code";
+        let mut toc = Vec::new();
+        toc.extend_from_slice(&24u32.to_be_bytes());
+        toc.extend_from_slice(&0u32.to_be_bytes());
+        toc.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        toc.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        toc.extend_from_slice(b"\0mhide\0\0");
+        assert_eq!(toc.len(), 24);
+
+        let archive = |version: u32| {
+            let mut data = body.to_vec();
+            data.extend_from_slice(&toc);
+            data.extend_from_slice(MAGIC);
+            let size = data.len() - MAGIC.len() + COOKIE_V21;
+            for n in [size as u32, body.len() as u32, 24, version] {
+                data.extend_from_slice(&n.to_be_bytes());
+            }
+            data.extend_from_slice(b"python3.dll");
+            data.resize(size, 0);
+            extract_to_memory(&data).unwrap().entries.remove(0)
+        };
+        let known = archive(312);
+        assert_eq!(known.name, "hide.pyc");
+        assert_eq!(known.data[..4], [0xcb, 0x0d, 0x0d, 0x0a]);
+        assert_eq!(known.data[16..], body[..]);
+        // A release the table doesn't list keeps the placeholder.
+        assert_eq!(archive(399).data[..4], [0; 4]);
     }
 
     /// PYZ members that all name one corrupt span used to be copied out raw

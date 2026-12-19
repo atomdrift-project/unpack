@@ -2,6 +2,14 @@
 
 All notable changes to unpack. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixes
+
+- Extract Nuitka 4 one-file payloads, whose table of contents replaced the `KAY` marker. They read as having no payload.
+- Extract a PyInstaller archive whose cookie magic was changed, or hidden behind a stray copy, by the cookie's layout.
+- Give modules of a PyInstaller archive without a PYZ the pyc magic of their Python release, not a zeroed header that no reader takes for bytecode.
+
 ## 1.0.0 (2026-12-16)
 
 ### Features
