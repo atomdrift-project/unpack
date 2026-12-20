@@ -12,6 +12,7 @@ All notable changes to unpack. Versions follow [semantic versioning](https://sem
 ### Fixes
 
 - Modules from PyInstaller archives without a PYZ now get a real `pyc` magic, not zeros that no reader accepts.
+- Live malware samples no longer ship in the source tree; tests read them from `HOSTILE_CORPUS` instead.
 
 ## 1.0.0 (2026-12-16)
 
