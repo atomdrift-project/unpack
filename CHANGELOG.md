@@ -2,15 +2,12 @@
 
 All notable changes to unpack. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.1.0 (2026-12-20)
-
-### Features
-
-- Nuitka 4 one-file programs are now unpacked; they dropped the `KAY` marker, so we used to find nothing.
-- PyInstaller archives with a doctored cookie magic, or a decoy copy, are now found by the cookie's layout.
+## 1.0.1 (2026-12-20)
 
 ### Fixes
 
+- Nuitka 4 one-file programs are now unpacked; they dropped the `KAY` marker, so we used to find nothing.
+- PyInstaller archives with a doctored cookie magic, or a decoy copy, are now found by the cookie's layout.
 - Modules from PyInstaller archives without a PYZ now get a real `pyc` magic, not zeros that no reader accepts.
 - Live malware samples no longer ship in the source tree; tests read them from `HOSTILE_CORPUS` instead.
 
