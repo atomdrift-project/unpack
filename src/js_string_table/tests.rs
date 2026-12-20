@@ -1,6 +1,11 @@
 use super::*;
-const BASE: &str = include_str!("../testdata/vsix-string-table/base64-proxies.js");
-const RC4: &str = include_str!("../testdata/vsix-string-table/rc4-proxies.js");
+/// Real VS Code extension droppers, or `None` without the hostile corpus.
+fn base() -> Option<String> {
+    crate::test_corpus::script("script/vsix-base64-proxies.js.zst")
+}
+fn rc4() -> Option<String> {
+    crate::test_corpus::script("script/vsix-rc4-proxies.js.zst")
+}
 fn reduce(source: &str) -> Option<String> {
     decode(source, &crate::script::javascript(source)?)
 }
@@ -78,10 +83,11 @@ fn coerces_radix_strings_without_parse_int_prefix_truncation() {
 }
 #[test]
 fn reduces_string_valued_offset_objects_and_obscured_rc4_modulus() {
+    let Some(rc4) = rc4() else { return };
     let number_fields =
         regex::Regex::new(r"(:\s*)(0x[0-9a-fA-F]+)\b").expect("valid numeric-field pattern");
     let source = number_fields
-        .replace_all(RC4, r#"$1"$2""#)
+        .replace_all(&rc4, r#"$1"$2""#)
         .to_string()
         .replace("0x100", "(0x80+0x80)");
     let out = reduce(&source).expect("constant string offsets and arithmetic RC4 bounds");
@@ -123,7 +129,8 @@ fn reduces_mixed_decoders_sharing_the_checksum_table() {
 }
 #[test]
 fn reduces_base64_proxy_chains_and_constant_string_joins() {
-    let out = reduce(BASE).expect("recognized Base64 table");
+    let Some(base) = base() else { return };
+    let out = reduce(&base).expect("recognized Base64 table");
     assert!(out.contains("require(\n      \"child_process\""));
     assert!(out.contains("--install-extension"));
     assert!(
@@ -137,45 +144,49 @@ fn reduces_base64_proxy_chains_and_constant_string_joins() {
 }
 #[test]
 fn reduces_rc4_keys_through_numeric_proxies() {
-    let out = reduce(RC4).expect("recognized RC4 table");
+    let Some(rc4) = rc4() else { return };
+    let out = reduce(&rc4).expect("recognized RC4 table");
     assert!(out.contains("\"runInContext\""));
     assert!(out.contains("\"getSignaturesForAddress\""));
     assert!(out.contains("\"base64\""));
 }
 #[test]
 fn rejects_unproved_rotation_and_nondecoder_lookalikes() {
-    let wrong = BASE.replace(
+    let Some(base) = base() else { return };
+    let wrong = base.replace(
         "})(e, -0xb7fb3 + 0xb252c + 0x1 * 0x97d71);",
         "})(e, 9999999999);",
     );
-    assert_ne!(wrong, BASE);
+    assert_ne!(wrong, base);
     assert!(reduce(&wrong).is_none());
-    assert!(reduce(&BASE.replace("charAt", "readCharacter")).is_none());
+    assert!(reduce(&base.replace("charAt", "readCharacter")).is_none());
 }
 #[test]
 fn rejects_table_mutation_and_escaped_array_producers() {
-    assert!(reduce(&BASE.replace("return cR;", "cR.reverse(); return cR;")).is_none());
-    let escaped = BASE.replace(
+    let Some(base) = base() else { return };
+    assert!(reduce(&base.replace("return cR;", "cR.reverse(); return cR;")).is_none());
+    let escaped = base.replace(
         "var l = require(\"fs\")",
         "const leaked = e(); leaked.reverse(); var l = require(\"fs\")",
     );
-    assert_ne!(escaped, BASE);
+    assert_ne!(escaped, base);
     assert!(reduce(&escaped).is_none());
-    let mutated = BASE.replace("const t = a();", "const t = a(); t.reverse();");
-    assert_ne!(mutated, BASE);
+    let mutated = base.replace("const t = a();", "const t = a(); t.reverse();");
+    assert_ne!(mutated, base);
     assert!(reduce(&mutated).is_none());
 }
 #[test]
 fn retains_shadowed_proxy_calls_and_rejects_callable_reassignment() {
-    let shadowed = BASE.replace("function V(c) {", "function V(c) { let ad = unknown;");
+    let Some(base) = base() else { return };
+    let shadowed = base.replace("function V(c) {", "function V(c) { let ad = unknown;");
     let out = reduce(&shadowed).expect("unshadowed calls still reduce");
     assert!(out.contains("let ad = unknown"));
-    let changed = BASE.replace(
+    let changed = base.replace(
         "var l = require(\"fs\")",
         "f = unknown; var l = require(\"fs\")",
     );
     assert!(reduce(&changed).is_none());
-    let changed = BASE.replace(
+    let changed = base.replace(
         "var l = require(\"fs\")",
         "const parseInt = unknown; var l = require(\"fs\")",
     );
@@ -183,25 +194,27 @@ fn retains_shadowed_proxy_calls_and_rejects_callable_reassignment() {
 }
 #[test]
 fn preserves_calls_shadowed_by_arrow_and_destructured_bindings() {
+    let Some(base) = base() else { return };
     for parameter in ["ad", "(ad)", "({ad})"] {
         let extra =
             format!("function V(c) {{ const callback = {parameter} => ad(-239,-140,-156,-124);");
-        let source = BASE.replace("function V(c) {", &extra);
+        let source = base.replace("function V(c) {", &extra);
         let out = reduce(&source).expect("other unshadowed lookups reduce");
         assert!(out.contains("ad(-239,-140,-156,-124)"), "{parameter}");
     }
 }
 #[test]
 fn preserves_indirect_eval_and_async_forwarding() {
-    let source = BASE.replace("            x,", "            eval,");
-    assert_ne!(source, BASE);
+    let Some(base) = base() else { return };
+    let source = base.replace("            x,", "            eval,");
+    assert_ne!(source, base);
     let out = reduce(&source).expect("other lookups reduce");
     assert!(out.contains("z[\"vdfOy\"]("));
-    let source = BASE.replace(
+    let source = base.replace(
         "vdfOy: function (G, J, K, N)",
         "vdfOy: async function (G, J, K, N)",
     );
-    assert_ne!(source, BASE);
+    assert_ne!(source, base);
     let out = reduce(&source).expect("other lookups reduce");
     assert!(out.contains("z[\"vdfOy\"]("));
 }
@@ -214,32 +227,37 @@ fn integer_conversion_uses_javascript_wrapping() {
 }
 #[test]
 fn preserves_dynamic_calls_and_side_effecting_proxies() {
-    let source = BASE.replace(
+    let Some(base) = base() else { return };
+    let source = base.replace(
         "function ae(a, c, t, u) {",
         "function ae(a, c, t, u) { audit();",
     );
     let out = reduce(&source).expect("other safe proxies still reduce");
     assert!(out.contains("ae(0x415, 0x3aa, 0x3a3, 0x472)"));
-    let source = BASE.replace(
+    let source = base.replace(
         "ad(-0xef, -0x8c, -0x9c, -0x7c)",
         "ad(-0xef, readKey(), -0x9c, -0x7c)",
     );
     let out = reduce(&source).expect("remaining constants reduce");
     assert!(out.contains("ad(-0xef, readKey(), -0x9c, -0x7c)"));
 }
-fn escaped_terminal_fixture() -> String {
-    BASE.replace(
-        "function activate(context) {",
-        "function activate(context, e) {",
-    )
-    .replace(
-        "}\nexports.activate = activate;",
-        "return external(e);\n}\nexports.activate = activate;",
-    )
+fn escaped_terminal_fixture() -> Option<String> {
+    let source = base()?
+        .replace(
+            "function activate(context) {",
+            "function activate(context, e) {",
+        )
+        .replace(
+            "}\nexports.activate = activate;",
+            "return external(e);\n}\nexports.activate = activate;",
+        );
+    Some(source)
 }
 #[test]
 fn recovers_only_immediate_prefix_before_terminal_producer_escape() {
-    let input = escaped_terminal_fixture();
+    let Some(input) = escaped_terminal_fixture() else {
+        return;
+    };
     assert!(input.contains("return external(e);"));
     let out = reduce(&input).expect("stable immediate prefix");
     assert!(out.contains("https://github.com/francesca898/dqwffqw/releases/download/vsx/autoimport-smart-tool-2.5.8.vsix"));
@@ -251,7 +269,8 @@ fn recovers_only_immediate_prefix_before_terminal_producer_escape() {
 }
 #[test]
 fn accepts_a_simple_parameter_shadowed_by_the_table_function() {
-    let input = BASE.replace(
+    let Some(base) = base() else { return };
+    let input = base.replace(
         "function activate(context) {",
         "function activate(context, e) {",
     );
@@ -263,8 +282,11 @@ fn accepts_a_simple_parameter_shadowed_by_the_table_function() {
 }
 #[test]
 fn rejects_earlier_producer_escape_and_mutation_even_with_terminal_return() {
+    let Some(fixture) = escaped_terminal_fixture() else {
+        return;
+    };
     for extra in ["external(e);", "e().push('mutation');"] {
-        let input = escaped_terminal_fixture().replace(
+        let input = fixture.replace(
             "return external(e);",
             &format!("{extra} return external(e);"),
         );
@@ -273,7 +295,9 @@ fn rejects_earlier_producer_escape_and_mutation_even_with_terminal_return() {
 }
 #[test]
 fn terminal_escape_does_not_rewrite_nested_function_bodies() {
-    let input = escaped_terminal_fixture();
+    let Some(input) = escaped_terminal_fixture() else {
+        return;
+    };
     let out = reduce(&input).expect("stable prefix");
     fn deferred(source: &str) -> String {
         let tree = crate::script::javascript(source).expect("parsed JavaScript fixture");
@@ -469,8 +493,12 @@ fn producer_text_gate_matches_minified_and_formatted_producers() {
 fn reduces_log_electron_lazy_decoder_excerpt() {
     // An Electron stealer's bundle: a 3168-entry table, an 11-term checksum,
     // and every lookup through a swapped-argument offset wrapper.
-    let source = include_str!("../testdata/obfuscator-io/lazy-decoder-excerpt.js");
-    let out = reduce(source).expect("proved rotation");
+    let Some(source) =
+        crate::test_corpus::script("script/obfuscator-io-lazy-decoder-excerpt.js.zst")
+    else {
+        return;
+    };
+    let out = reduce(&source).expect("proved rotation");
     assert!(out.contains(r#"const name="log-electron";"#));
     assert!(out.contains(r#"const repository="carfulot/log-electron";"#));
     assert!(out.contains(
@@ -481,14 +509,15 @@ fn reduces_log_electron_lazy_decoder_excerpt() {
 }
 #[test]
 fn objects_written_through_patterns_or_with_unknown_keys_stay_unreduced() {
-    assert_eq!(reduce(BASE).expect("baseline").matches("b5.a").count(), 0);
+    let Some(base) = base() else { return };
+    assert_eq!(reduce(&base).expect("baseline").matches("b5.a").count(), 0);
     let declared = "const b5 = {";
     for source in [
-        BASE.replacen(declared, &format!("[b5.a] = [0]; {declared}"), 1),
-        BASE.replacen(declared, &format!("({{ v: b5.a }} = {{}}); {declared}"), 1),
-        BASE.replacen(declared, &format!("for (b5.a in {{}}); {declared}"), 1),
-        BASE.replacen(declared, "const b5 = { ...extra,", 1),
-        BASE.replacen(declared, "const b5 = { [k]: 1,", 1),
+        base.replacen(declared, &format!("[b5.a] = [0]; {declared}"), 1),
+        base.replacen(declared, &format!("({{ v: b5.a }} = {{}}); {declared}"), 1),
+        base.replacen(declared, &format!("for (b5.a in {{}}); {declared}"), 1),
+        base.replacen(declared, "const b5 = { ...extra,", 1),
+        base.replacen(declared, "const b5 = { [k]: 1,", 1),
     ] {
         let out = reduce(&source).expect("other lookups still reduce");
         assert!(out.matches("b5.a").count() > 1, "b5 was reduced");

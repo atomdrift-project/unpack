@@ -2,13 +2,16 @@
 
 All notable changes to unpack. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.1.0 (2026-12-20)
+
+### Features
+
+- Nuitka 4 one-file programs are now unpacked; they dropped the `KAY` marker, so we used to find nothing.
+- PyInstaller archives with a doctored cookie magic, or a decoy copy, are now found by the cookie's layout.
 
 ### Fixes
 
-- Extract Nuitka 4 one-file payloads, whose table of contents replaced the `KAY` marker. They read as having no payload.
-- Extract a PyInstaller archive whose cookie magic was changed, or hidden behind a stray copy, by the cookie's layout.
-- Give modules of a PyInstaller archive without a PYZ the pyc magic of their Python release, not a zeroed header that no reader takes for bytecode.
+- Modules from PyInstaller archives without a PYZ now get a real `pyc` magic, not zeros that no reader accepts.
 
 ## 1.0.0 (2026-12-16)
 

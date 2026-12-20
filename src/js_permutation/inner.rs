@@ -930,8 +930,11 @@ fn reduce_aliases(
 
 #[cfg(test)]
 mod tests {
-    fn configuration() -> Result<String, Box<dyn std::error::Error>> {
-        let source = include_str!("../testdata/javascript-permutation/expected.js");
+    /// The second stage of a real npm loader, or `None` without the corpus.
+    fn stage2() -> Option<String> {
+        crate::test_corpus::script("script/jso-permutation-stage2.js.zst")
+    }
+    fn configuration(source: &str) -> Result<String, Box<dyn std::error::Error>> {
         let tree = super::parse(source).ok_or("parse source")?;
         let all = super::nodes(tree.root_node()).ok_or("nodes")?;
         super::super::literal_table(source, tree.root_node(), &all)
@@ -940,8 +943,8 @@ mod tests {
     #[test]
     fn exposes_reviewed_stage_calls_without_running_them() -> Result<(), Box<dyn std::error::Error>>
     {
-        let input = include_str!("../testdata/javascript-permutation/expected.js");
-        let config = super::super::reduce_literal_table(input).ok_or("configuration")?;
+        let Some(input) = stage2() else { return Ok(()) };
+        let config = super::super::reduce_literal_table(&input).ok_or("configuration")?;
         let mut normalized = config.clone();
         for _ in 0..16 {
             let Some(next) = super::inline_helpers(&normalized) else {
@@ -958,7 +961,7 @@ mod tests {
         assert!(config.contains("[\"spawn\"]("), "{config}");
         assert!(config.contains("[\"get\"]("));
         assert!(config.contains("[\"Buffer\"][\"from\"]("));
-        let renamed = configuration()?
+        let renamed = configuration(&input)?
             .replace("a0b", "lookup_index")
             .replace("a0a", "get_words")
             .replace("const o=", "const integer_lookup=")
@@ -973,7 +976,10 @@ mod tests {
     #[test]
     fn refuses_changed_recipes_and_ambiguous_table_state() -> Result<(), Box<dyn std::error::Error>>
     {
-        let input = configuration()?;
+        let Some(source) = stage2() else {
+            return Ok(());
+        };
+        let input = configuration(&source)?;
         for changed in [
             format!("{input};a0b=unknown;"),
             format!("{input};parseInt=unknown;"),
@@ -999,7 +1005,10 @@ mod tests {
     #[test]
     fn tracks_read_only_aliases_in_their_own_lexical_scope()
     -> Result<(), Box<dyn std::error::Error>> {
-        let input = configuration()?;
+        let Some(source) = stage2() else {
+            return Ok(());
+        };
+        let input = configuration(&source)?;
         for extra in ["t._=unknown;", "mutate(t);", "t=unknown;"] {
             let changed = input.replace(
                 "t._= jso$ft$giden$a_48b();",

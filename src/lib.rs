@@ -911,19 +911,20 @@ mod tests {
     #[test]
     fn script_methods_recover_and_are_listed() {
         let table = r#"var tab = new Array(); tab["a"]="var ";tab["b"]="x = ";tab["c"]="1; ";tab["d"]="alert(x);";eval(tab["a"]+tab["b"]+tab["c"]+tab["d"]);"#;
-        let inputs: [(&[u8], &str); 3] = [
-            (table.as_bytes(), "javascript-literal-program"),
+        let inputs = [
+            (Some(table.to_owned()), "javascript-literal-program"),
             (
-                include_bytes!("testdata/vsix-string-table/base64-proxies.js"),
+                test_corpus::script("script/vsix-base64-proxies.js.zst"),
                 "js-constant-string-table",
             ),
             (
-                include_bytes!("testdata/javascript-permutation/loader.js"),
+                test_corpus::script("script/jso-permutation-loader.js.zst"),
                 "javascript-literal-program",
             ),
         ];
         for (input, method) in inputs {
-            let outcome = try_all(input, &Options::default());
+            let Some(input) = input else { continue };
+            let outcome = try_all(input.as_bytes(), &Options::default());
             assert!(
                 outcome.unpacked.iter().any(|file| file.method == method),
                 "{method}: {:?}",

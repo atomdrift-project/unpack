@@ -540,7 +540,10 @@ fn reduces_a_sample_excerpt() {
     // (MSI-packed Electron app), followed by forty of its call sites:
     // `__p_rN9C_MAIN_STR(__p_3lGh_dlrArray[0x…])`, cached basE91 under a
     // shuffled alphabet behind a `...varMask` accessor.
-    let source = include_str!("../testdata/js-confuser/main-str-excerpt.js");
+    let Some(source) = crate::test_corpus::script("script/js-confuser-main-str-excerpt.js.zst")
+    else {
+        return;
+    };
     let found = recover(source.as_bytes()).expect("reduced");
     for want in [
         r#"sink("create")"#,

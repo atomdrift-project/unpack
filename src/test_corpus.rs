@@ -42,3 +42,9 @@ pub(crate) fn sample(rel: &str) -> Option<Vec<u8>> {
         Some(bytes)
     }
 }
+
+/// [`sample`] for a script specimen, as text.
+#[cfg(feature = "script")]
+pub(crate) fn script(rel: &str) -> Option<String> {
+    sample(rel).map(|bytes| String::from_utf8(bytes).expect("UTF-8 specimen"))
+}

@@ -103,8 +103,10 @@ fn other_alphabets_and_containers() {
 /// fifteen `ZAUTHSS += '…'` chunks, then b64decode, zlib.decompress, exec.
 #[test]
 fn jeilyfish_regression() {
-    let source = include_str!("testdata/python-joined/jeilyfish-tail.py");
-    let payload = one(source);
+    let Some(source) = crate::test_corpus::script("script/jeilyfish-tail.py.zst") else {
+        return;
+    };
+    let payload = one(&source);
     assert_eq!(payload.chain, ["base64", "zlib"]);
     assert_eq!(payload.pieces, 15);
     let text = String::from_utf8(payload.data).unwrap();

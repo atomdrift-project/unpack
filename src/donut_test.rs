@@ -418,7 +418,10 @@ fn mutated_loaders_never_panic() {
 /// module header, but not the module.
 #[test]
 fn real_instance_header_decrypts() {
-    let excerpt = include_bytes!("testdata/donut/instance-header-v1.bin");
+    let Some(excerpt) = crate::test_corpus::sample("fragments/donut-instance-header-v1.bin.zst")
+    else {
+        return;
+    };
     assert_eq!(excerpt[0], 0xe8);
     let instance = &excerpt[5..];
     let (layout, plain) = open(instance, true).expect("known layout");
@@ -430,5 +433,5 @@ fn real_instance_header_decrypts() {
     assert_eq!(u32_le(&plain, m + MODULE_COMPRESS), Some(1));
     assert_eq!(&plain[m + MODULE_DATA..][..2], b"MZ");
     // Truncated, it is no longer a loader.
-    assert_eq!(recover(excerpt), Ok(None));
+    assert_eq!(recover(&excerpt), Ok(None));
 }

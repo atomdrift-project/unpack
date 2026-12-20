@@ -169,28 +169,34 @@ fn rejects_inert_modified_and_unknown_recipes() {
 }
 #[test]
 fn reconstructs_reviewed_loader_exactly() {
-    let source = include_str!("../testdata/javascript-permutation/loader.js");
-    let expected = include_str!("../testdata/javascript-permutation/expected.js");
-    let tree = crate::script::javascript(source).expect("syntax tree");
+    let (Some(source), Some(expected)) = (
+        crate::test_corpus::script("script/jso-permutation-loader.js.zst"),
+        crate::test_corpus::script("script/jso-permutation-stage2.js.zst"),
+    ) else {
+        return;
+    };
+    let tree = crate::script::javascript(&source).expect("syntax tree");
     let all = nodes(tree.root_node()).expect("nodes");
     let p = template_signature(PERMUTATION, true).expect("permutation");
     let d = template_signature(DICTIONARY, false).expect("dictionary");
     let recovered: Vec<_> = all
         .into_iter()
         .filter(|n| n.kind() == "statement_block")
-        .filter_map(|n| recipe(n, source, &p, &d))
+        .filter_map(|n| recipe(n, &source, &p, &d))
         .flatten()
         .collect();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].1, expected);
-    let result = decode(source);
+    let result = decode(&source);
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0].1, decode(expected)[0].1);
+    assert_eq!(result[0].1, decode(&expected)[0].1);
 }
 #[test]
 fn reconstructs_only_proven_literal_configuration_table() {
-    let source = include_str!("../testdata/javascript-permutation/expected.js");
-    let result = decode(source);
+    let Some(source) = crate::test_corpus::script("script/jso-permutation-stage2.js.zst") else {
+        return;
+    };
+    let result = decode(&source);
     assert_eq!(result.len(), 1);
     assert!(
         result[0]
@@ -199,7 +205,7 @@ fn reconstructs_only_proven_literal_configuration_table() {
     );
     assert!(result[0].1.contains("$v$5;kmc$ldm*5SA"));
     for negative in [
-        serde_json::to_string(source).expect("quoted source"),
+        serde_json::to_string(&source).expect("quoted source"),
         source.replace("return a+ b", "return fetch(a)+b"),
         format!("{source};String=unknown;"),
         source.replace("return String", "return unknown"),
