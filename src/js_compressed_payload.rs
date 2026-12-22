@@ -117,7 +117,10 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<RecoveredPayload> {
                 if candidate_js.len() < MIN_JS_LEN || !is_executable_js(&candidate_js) {
                     continue;
                 }
-                if out.iter().any(|existing: &RecoveredPayload| existing.text == candidate_js) {
+                if out
+                    .iter()
+                    .any(|existing: &RecoveredPayload| existing.text == candidate_js)
+                {
                     continue;
                 }
                 out.push(RecoveredPayload {
@@ -131,7 +134,9 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<RecoveredPayload> {
         }
         if text.len() >= MIN_JS_LEN
             && is_executable_js(&text)
-            && !out.iter().any(|existing: &RecoveredPayload| existing.text == text)
+            && !out
+                .iter()
+                .any(|existing: &RecoveredPayload| existing.text == text)
         {
             out.push(RecoveredPayload {
                 offset,
