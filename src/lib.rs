@@ -55,6 +55,8 @@ pub mod fragment_gcm_pe;
 pub mod hex_rc4_nextbyte;
 mod image;
 #[cfg(feature = "script")]
+pub mod js_compressed_payload;
+#[cfg(feature = "script")]
 pub mod js_confuser;
 #[cfg(feature = "script")]
 pub mod js_decimal_packer;
@@ -297,6 +299,11 @@ pub const METHODS: &[(&str, &str)] = &[
     (
         "hex/xor",
         "a command line JavaScript decodes from hex and XOR and executes",
+    ),
+    #[cfg(feature = "script")]
+    (
+        "js-compressed-payload",
+        "JavaScript decoded from a base64 compressed string or JSON envelope",
     ),
     #[cfg(feature = "script")]
     (
@@ -558,6 +565,7 @@ fn scripts(data: &[u8], outcome: &mut Outcome) {
     // the parse costs far more than these scans.
     let wants_tree = js_string_table::worth_parsing(source)
         || js_xor_command::worth_parsing(source)
+        || js_compressed_payload::worth_parsing(source)
         || source.contains("data:text/javascript;base64,") && source.contains("join");
     let mut string_table = None;
     if wants_tree && let Some(tree) = script::javascript(source) {
@@ -641,6 +649,13 @@ fn javascript_trees(
             "hex/xor",
             command.text.into_bytes(),
         );
+    }
+    for payload in js_compressed_payload::decode(source, tree) {
+        let name = match &payload.key {
+            Some(key) => format!("js-compressed-payload/json-{key}-{}.js", payload.offset),
+            None => format!("js-compressed-payload/stage-{}.js", payload.offset),
+        };
+        outcome.push(name, "js-compressed-payload", payload.text.into_bytes());
     }
     for (offset, module) in js_joined_module::decode(source, tree) {
         let layers = js_joined_module::encrypted_layers(source, tree, &module, offset);
