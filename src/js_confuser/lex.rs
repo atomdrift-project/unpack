@@ -88,6 +88,11 @@ const PUNCTUATORS: [&str; 52] = [
 ];
 const SINGLE: &[u8] = b"~?:=.@#";
 
+/// Bytes scanned for regular expressions that turn out to be divisions, as a
+/// multiple of the source. Real sources scan a fraction of one source length;
+/// an unclosed class (`/[/[/[…`) would rescan the rest at every `/`.
+const REGEX_RESCANS: usize = 8;
+
 /// Words after which a `/` starts a regular expression, not a division.
 const BEFORE_REGEX: [&str; 14] = [
     "return",
@@ -132,6 +137,7 @@ pub(super) fn lex(source: &str, max_tokens: usize) -> Option<Lexed<'_>> {
     let mut stack: Vec<Option<usize>> = Vec::new();
     let mut pair: Vec<u32> = Vec::with_capacity(tokens.capacity());
     let mut i = 0usize;
+    let mut rescans = source.len().saturating_mul(REGEX_RESCANS);
     let push = |tokens: &mut Vec<Token>, pair: &mut Vec<u32>, kind, start: usize, end: usize| {
         tokens.push(Token {
             kind,
@@ -154,7 +160,7 @@ pub(super) fn lex(source: &str, max_tokens: usize) -> Option<Lexed<'_>> {
                 i = i + 2 + memchr::memmem::find(bytes.get(i + 2..)?, b"*/")? + 2;
             }
             b'"' | b'\'' => {
-                i = string_end(bytes, i, c)?;
+                i = string_end(bytes, i, c).ok()?;
                 push(&mut tokens, &mut pair, Kind::Str, start, i);
             }
             b'`' => {
@@ -184,15 +190,21 @@ pub(super) fn lex(source: &str, max_tokens: usize) -> Option<Lexed<'_>> {
                 i = number_end(bytes, i);
                 push(&mut tokens, &mut pair, Kind::Number, start, i);
             }
-            b'/' if regex_allowed(source, &tokens) => {
-                if let Some(end) = regex_end(bytes, i) {
+            b'/' if regex_allowed(source, &tokens) => match regex_end(bytes, i) {
+                Ok(end) => {
                     i = end;
                     push(&mut tokens, &mut pair, Kind::Regex, start, i);
-                } else {
+                }
+                Err(stop) => {
+                    let Some(left) = rescans.checked_sub(stop - i) else {
+                        tracing::debug!(at = i, "tokenizer abandoned: unclosed regex literals");
+                        return None;
+                    };
+                    rescans = left;
                     i += 1;
                     push(&mut tokens, &mut pair, Kind::Punct, start, i);
                 }
-            }
+            },
             c if ident_byte(c) || c == b'\\' => {
                 i += 1;
                 while bytes.get(i).is_some_and(|&b| ident_byte(b) || b == b'\\') {
@@ -247,20 +259,22 @@ pub(super) fn lex(source: &str, max_tokens: usize) -> Option<Lexed<'_>> {
     })
 }
 
-/// The end of the quoted string starting at `start`; `None` if a raw line
-/// break or the end of the source comes first.
-pub(super) fn string_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+/// The end of the quoted string starting at `start`, or `Err` with where the
+/// scan stopped if a raw line break or the end of the source comes first.
+pub(super) fn string_end(bytes: &[u8], start: usize, quote: u8) -> Result<usize, usize> {
     let mut j = start + 1;
-    loop {
-        let rest = bytes.get(j..)?;
-        let n = memchr::memchr3(quote, b'\\', b'\n', rest)?;
+    while let Some(n) = bytes
+        .get(j..)
+        .and_then(|rest| memchr::memchr3(quote, b'\\', b'\n', rest))
+    {
         j += n;
-        match bytes.get(j)? {
-            b'\\' => j += 2,
-            b'\n' => return None,
-            _ => return Some(j + 1),
+        match bytes.get(j) {
+            Some(b'\\') => j += 2,
+            Some(b'\n') => return Err(j),
+            _ => return Ok(j + 1),
         }
     }
+    Err(bytes.len())
 }
 
 /// From inside a template literal: the end of this piece and whether it ends
@@ -308,15 +322,16 @@ fn regex_allowed(source: &str, tokens: &[Token]) -> bool {
     }
 }
 
-/// The end of the regular expression literal at `start`, or `None` if a line
-/// break comes first (then the `/` was a division after all).
-fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
+/// The end of the regular expression literal at `start`, or `Err` with where
+/// the scan stopped if a line break or the end of the source comes first
+/// (then the `/` was a division after all).
+fn regex_end(bytes: &[u8], start: usize) -> Result<usize, usize> {
     let mut j = start + 1;
     let mut class = false;
     loop {
-        match *bytes.get(j)? {
+        match *bytes.get(j).ok_or(bytes.len())? {
             b'\\' => j += 1,
-            b'\n' | b'\r' => return None,
+            b'\n' | b'\r' => return Err(j),
             b'[' => class = true,
             b']' => class = false,
             b'/' if !class => break,
@@ -328,5 +343,5 @@ fn regex_end(bytes: &[u8], start: usize) -> Option<usize> {
     while bytes.get(j).is_some_and(|&b| ident_byte(b)) {
         j += 1;
     }
-    Some(j)
+    Ok(j)
 }

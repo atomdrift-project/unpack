@@ -56,8 +56,13 @@ struct Context<'a, 'tree> {
     parents: HashMap<usize, Node<'tree>>,
     scopes: HashMap<usize, usize>,
     next: HashMap<usize, Node<'tree>>,
-    /// Whether each (name, module) is used only through its reviewed calls.
+    /// Every identifier, by name.
+    identifiers: HashMap<&'a str, Vec<Node<'tree>>>,
+    /// Whether each (name, module) is that module's import, used only
+    /// through its reviewed calls.
     reviewed: HashMap<(String, &'static str), bool>,
+    /// Imported names that may still be read to resolve a module.
+    lookups: usize,
     fuel: usize,
 }
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -85,6 +90,11 @@ impl<'a, 'tree> Context<'a, 'tree> {
     /// Fill `parents`, `scopes` and `next` from the parent-first node list.
     fn index_tree(&mut self) {
         for &node in &self.nodes {
+            if node.kind() == "identifier"
+                && let Some(name) = self.source.get(node.byte_range())
+            {
+                self.identifiers.entry(name).or_default().push(node);
+            }
             let scope = if matches!(
                 node.kind(),
                 "function_definition" | "class_definition" | "module" | "lambda"
@@ -192,51 +202,62 @@ impl<'a, 'tree> Context<'a, 'tree> {
         let reviewed = match self.reviewed.get(&key) {
             Some(&reviewed) => reviewed,
             None => {
-                let reviewed = self.only_reviewed_calls(name, import, expected);
+                let reviewed = self.imports(import, name, expected)
+                    && self.only_reviewed_calls(name, import, expected);
                 self.reviewed.insert(key, reviewed);
                 reviewed
             }
         };
-        reviewed
-            && import.kind() == "import_statement"
-            && self.parent(import).is_some_and(|p| p.kind() == "module")
-            && import.start_byte() < identifier.start_byte()
-            && children(import).into_iter().any(|n| {
-                self.import_name(n).as_deref() == Some(name)
-                    && (self.text(n) == Some(expected)
-                        || n.child_by_field_name("name").and_then(|n| self.text(n))
-                            == Some(expected))
-            })
+        reviewed && import.start_byte() < identifier.start_byte()
+    }
+    /// Whether `import` is a module-level import of `expected` as `name`.
+    fn imports(&mut self, import: Node<'tree>, name: &str, expected: &str) -> bool {
+        if import.kind() != "import_statement"
+            || self.parent(import).is_none_or(|p| p.kind() != "module")
+        {
+            return false;
+        }
+        // One statement can import thousands of names, each looked up here.
+        let names = usize::try_from(import.child_count()).unwrap_or(usize::MAX);
+        let Some(left) = self.lookups.checked_sub(names) else {
+            tracing::debug!("import lookup budget exhausted");
+            return false;
+        };
+        self.lookups = left;
+        children(import).into_iter().any(|n| {
+            self.import_name(n).as_deref() == Some(name)
+                && (self.text(n) == Some(expected)
+                    || n.child_by_field_name("name").and_then(|n| self.text(n)) == Some(expected))
+        })
     }
     /// Whether `name`, outside its `import`, appears only as the object of a
     /// reviewed call on the `expected` module. Cached per name: each call of
-    /// [`Self::module`] would otherwise scan every node again.
+    /// [`Self::module`] would otherwise scan every use again.
     fn only_reviewed_calls(&self, name: &str, import: Node<'_>, expected: &str) -> bool {
-        !self.nodes.iter().copied().any(|n| {
-            n.kind() == "identifier"
-                && self.text(n) == Some(name)
-                && !(n.start_byte() >= import.start_byte() && n.end_byte() <= import.end_byte())
-                && !self.parent(n).is_some_and(|attribute| {
-                    attribute.kind() == "attribute"
-                        && attribute.child_by_field_name("object") == Some(n)
-                        && attribute
-                            .child_by_field_name("attribute")
-                            .and_then(|p| self.text(p))
-                            .is_some_and(|method| {
-                                if expected == "base64" {
-                                    method == "b32decode"
-                                } else {
-                                    matches!(
-                                        method,
-                                        "run" | "Popen" | "call" | "check_call" | "check_output"
-                                    )
-                                }
-                            })
-                        && self.parent(attribute).is_some_and(|call| {
-                            call.kind() == "call"
-                                && call.child_by_field_name("function") == Some(attribute)
+        let uses = self.identifiers.get(name).map_or(&[][..], Vec::as_slice);
+        !uses.iter().copied().any(|n| {
+            let own = n.start_byte() >= import.start_byte() && n.end_byte() <= import.end_byte();
+            !own && !self.parent(n).is_some_and(|attribute| {
+                attribute.kind() == "attribute"
+                    && attribute.child_by_field_name("object") == Some(n)
+                    && attribute
+                        .child_by_field_name("attribute")
+                        .and_then(|p| self.text(p))
+                        .is_some_and(|method| {
+                            if expected == "base64" {
+                                method == "b32decode"
+                            } else {
+                                matches!(
+                                    method,
+                                    "run" | "Popen" | "call" | "check_call" | "check_output"
+                                )
+                            }
                         })
-                })
+                    && self.parent(attribute).is_some_and(|call| {
+                        call.kind() == "call"
+                            && call.child_by_field_name("function") == Some(attribute)
+                    })
+            })
         })
     }
     fn assignment(&self, reference: Node<'tree>) -> Option<Node<'tree>> {
@@ -570,7 +591,9 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Command> {
         parents: HashMap::new(),
         scopes: HashMap::new(),
         next: HashMap::new(),
+        identifiers: HashMap::new(),
         reviewed: HashMap::new(),
+        lookups: 8 * MAX_NODES,
         fuel: 4096,
     };
     context.index_tree();
@@ -773,5 +796,15 @@ mod tests {
         let output = run(&source);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         assert!(output.iter().all(|c| c.text == COMMAND));
+    }
+
+    #[test]
+    fn modules_resolve_among_many_imported_names() {
+        let names: String = (0..5_000).map(|i| format!("m{i}, ")).collect();
+        let source = fixture().replace("import base64\n", &format!("import {names}base64\n"))
+            + &"subprocess.run()\n".repeat(2_000);
+        let found = run(&source);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, COMMAND);
     }
 }

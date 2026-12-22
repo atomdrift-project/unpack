@@ -18,6 +18,9 @@ pub struct Image {
 }
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
+/// Most XOR candidates whose headers are decoded, per file. Only a `PE\0\0`
+/// where the DOS header points makes one, so short decoys do not count.
+const MAX_HEADERS: usize = 4096;
 /// Most XOR candidates tried, and most Base64 images kept, per file.
 const MAX_CANDIDATES: usize = 32;
 
@@ -152,14 +155,24 @@ pub fn xor_pes(data: &[u8]) -> Vec<Image> {
     // few times the input, never more than 64 MiB.
     let mut budget = data.len().saturating_mul(4).min(64 * 1024 * 1024);
     let mut out = Vec::new();
-    for (offset, key) in candidates.take(MAX_CANDIDATES) {
-        let Some(source) = data.get(offset..).filter(|s| s.len() <= MAX_OUTPUT) else {
-            continue;
-        };
-        let prefix: Vec<u8> = source.iter().take(8192).map(|byte| byte ^ key).collect();
-        if !plausible_pe_header(&prefix) {
-            continue;
-        }
+    let word = |source: &[u8], at: usize, key: u8| {
+        let bytes = source.get(at..)?.first_chunk::<4>()?;
+        Some(bytes.map(|byte| byte ^ key))
+    };
+    let images = candidates
+        .filter_map(|(offset, key)| {
+            let source = data.get(offset..).filter(|s| s.len() <= MAX_OUTPUT)?;
+            let header = u32::from_le_bytes(word(source, 60, key)?);
+            let header = usize::try_from(header).ok().filter(|&at| at <= 4096)?;
+            (word(source, header, key)? == *b"PE\0\0").then_some((offset, key, source))
+        })
+        .take(MAX_HEADERS)
+        .filter(|&(_, key, source)| {
+            let prefix: Vec<u8> = source.iter().take(8192).map(|byte| byte ^ key).collect();
+            plausible_pe_header(&prefix)
+        })
+        .take(MAX_CANDIDATES);
+    for (offset, key, source) in images {
         let Some(left) = budget.checked_sub(source.len()) else {
             continue;
         };
@@ -259,5 +272,12 @@ mod tests {
         assert_eq!(found[0].offset, 0);
         assert!(found.iter().map(|image| image.data.len()).sum::<usize>() <= 4 * media.len());
         assert!(found.len() < MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn short_decoys_do_not_hide_an_xor_image() {
+        let mut media = b"NY\x93\x03".repeat(10 * MAX_CANDIDATES);
+        media.extend(pe().iter().map(|b| b ^ 3));
+        assert!(xor_pes(&media).iter().any(|image| image.data == pe()));
     }
 }

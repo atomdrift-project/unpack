@@ -39,11 +39,57 @@ const MAX_SOURCE: usize = 24 * 1024 * 1024;
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RESULTS: usize = 8;
 
+/// An assignment of a one-line string, or of a here-string up to its body.
 static LITERALS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-    r#"(?m)^\s*\$[A-Za-z_][\w:]*\s*=\s*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|@'\r?\n([\s\S]*?)\r?\n'@|@"\r?\n([\s\S]*?)\r?\n"@)"#
-).ok()
+        r#"(?m)^\s*\$[A-Za-z_][\w:]*\s*=\s*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|@'\r?(\n)|@"\r?(\n))"#,
+    )
+    .ok()
 });
+
+/// The first `max` strings `source` assigns to variables: each one's text,
+/// offset and whether it was double-quoted.
+///
+/// Here-string terminators are searched for outside the regex: inside it,
+/// every unclosed opening would scan to the end of the file again.
+fn assigned_strings(source: &str, max: usize) -> Vec<(&str, usize, bool)> {
+    let mut out = Vec::new();
+    let Some(re) = LITERALS.as_ref() else {
+        return out;
+    };
+    let mut from = 0;
+    // Whether a terminator of each quote may still follow.
+    let mut single = true;
+    let mut double = true;
+    while out.len() < max
+        && let Some(c) = re.captures_at(source, from)
+        && let Some(end) = c.get(0).map(|m| m.end())
+    {
+        from = end;
+        if let Some(m) = c.get(1).or(c.get(2)) {
+            out.push((m.as_str(), m.start(), c.get(2).is_some()));
+            continue;
+        }
+        let is_double = c.get(4).is_some();
+        let (terminator, open) = if is_double {
+            ("\n\"@", &mut double)
+        } else {
+            ("\n'@", &mut single)
+        };
+        if !*open {
+            continue;
+        }
+        let Some(body) = source.get(end..).and_then(|rest| {
+            rest.get(..memchr::memmem::find(rest.as_bytes(), terminator.as_bytes())?)
+        }) else {
+            *open = false;
+            continue;
+        };
+        from = end + body.len() + terminator.len();
+        out.push((body.strip_suffix('\r').unwrap_or(body), end, is_double));
+    }
+    out
+}
 static BYTE_ARRAY: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i)\[\s*byte\s*\[\s*\]\s*\]\s*\$[A-Za-z_]\w*\s*=\s*@?\(\s*([0-9,\s]{512,})\s*\)")
         .ok()
@@ -152,22 +198,11 @@ pub fn extract(content: &[u8]) -> Vec<Payload> {
     if !aes && !xor {
         return out;
     }
-    let Some(re) = LITERALS.as_ref() else {
-        return out;
-    };
-    let literals: Vec<_> = re
-        .captures_iter(source)
-        .take(64)
-        .filter_map(|c| {
-            let m = (1..=4).find_map(|i| c.get(i))?;
-            // Interpolated double-quoted values are not constants.
-            if (c.get(2).is_some() || c.get(4).is_some())
-                && (m.as_str().contains('$') || m.as_str().contains('`'))
-            {
-                return None;
-            }
-            Some((m.as_str(), m.start()))
-        })
+    let literals: Vec<_> = assigned_strings(source, 64)
+        .into_iter()
+        // Interpolated double-quoted values are not constants.
+        .filter(|(text, _, double)| !double || !text.contains(['$', '`']))
+        .map(|(text, offset, _)| (text, offset))
         .collect();
     let decoded: Vec<_> = literals
         .iter()
@@ -241,6 +276,32 @@ pub fn extract(content: &[u8]) -> Vec<Payload> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigned_strings_match_powershell_quoting() {
+        let source = "$a = 'one'\r\n$b=\"two\"\n$c = @'\r\nthr\nee\r\n'@\n$d=@\"\n$x\n\"@\n\
+                      $e=@'\n\n'@\n$f=@\"\nopen\n$g='last'\n";
+        let found = assigned_strings(source, 64);
+        let texts: Vec<_> = found
+            .iter()
+            .map(|&(text, _, double)| (text, double))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("one", false),
+                ("two", true),
+                ("thr\nee", false),
+                ("$x", true),
+                ("", false),
+                ("last", false)
+            ]
+        );
+        for (text, offset, _) in found {
+            assert!(source[offset..].starts_with(text));
+        }
+        assert_eq!(assigned_strings(source, 2).len(), 2);
+    }
     use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 
     fn pe() -> Vec<u8> {

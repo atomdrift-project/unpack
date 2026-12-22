@@ -190,3 +190,25 @@ fn gate_needs_a_decoder_and_a_join() {
     assert!(worth_parsing("X += 'a'\nbase64.b64decode(X)"));
     assert!(worth_parsing("b64decode(''.join(p))"));
 }
+
+/// Doubling a list of empty strings adds no text, only memory: forty
+/// doublings ask for terabytes.
+#[test]
+fn doubled_lists_stay_bounded() {
+    for grow in ["a.extend(a)\n", "a += a\n", "a = a + a\n"] {
+        let source = format!("a = ['']\n{}b64decode(''.join(a))\n", grow.repeat(40));
+        assert!(run(&source).is_empty(), "{grow}");
+    }
+}
+
+/// The largest standard preset must fit in the xz decoder's memory limit.
+#[test]
+fn xz_payloads_decode_within_the_memory_limit() {
+    let mut xz = xz2::write::XzEncoder::new(Vec::new(), 9);
+    xz.write_all(PROGRAM.as_bytes()).unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(xz.finish().unwrap());
+    let (head, tail) = encoded.split_at(40);
+    let payload = one(&format!("X = '{head}'\nX += '{tail}'\nb64decode(X)\n"));
+    assert_eq!(payload.data, PROGRAM.as_bytes());
+    assert_eq!(payload.chain, ["base64", "xz"]);
+}

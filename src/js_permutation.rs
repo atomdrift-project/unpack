@@ -785,7 +785,7 @@ fn literal_table(source: &str, root: Node<'_>, all: &[Node<'_>]) -> Option<Strin
     Some(crate::js_decimal_packer::constant_tables(&result).unwrap_or(result))
 }
 
-fn reduce_literal_table(source: &str) -> Option<String> {
+fn reduce_literal_table_within(source: &str, fuel: &mut usize) -> Option<String> {
     if !source.contains("5578712") || !source.contains("charAt") {
         return None;
     }
@@ -795,7 +795,7 @@ fn reduce_literal_table(source: &str) -> Option<String> {
         return None;
     }
     let literal = literal_table(source, root, &nodes(root)?)?;
-    Some(inner::reduce(&literal).unwrap_or(literal))
+    Some(inner::reduce_within(&literal, fuel).unwrap_or(literal))
 }
 
 /// The JavaScript layers a recognized permutation/`Function` bootstrap, or
@@ -830,8 +830,10 @@ pub fn decode(source: &str) -> Vec<(usize, String)> {
     let mut output = Vec::new();
     let mut budget = MAX_OUTPUT;
     let mut fuel = MAX_FUEL;
+    // Apart from `fuel`, so that proving a table never starves a recipe.
+    let mut table_fuel = MAX_FUEL;
     if let Some(table) = literal_table(source, root, &all) {
-        let table = inner::reduce(&table).unwrap_or(table);
+        let table = inner::reduce_within(&table, &mut table_fuel).unwrap_or(table);
         budget = budget.saturating_sub(table.len());
         output.push((0, table));
     }
@@ -862,7 +864,7 @@ pub fn decode(source: &str) -> Vec<(usize, String)> {
             // Finish the recognized literal table here so the recovered layer
             // includes its real configuration on the first analysis pass.
             let text = plain::expand(&text).unwrap_or(text);
-            let text = reduce_literal_table(&text).unwrap_or(text);
+            let text = reduce_literal_table_within(&text, &mut table_fuel).unwrap_or(text);
             let Some(left) = budget.checked_sub(text.len()) else {
                 return output;
             };
@@ -871,6 +873,12 @@ pub fn decode(source: &str) -> Vec<(usize, String)> {
         }
     }
     output
+}
+
+/// [`reduce_literal_table_within`] with the work limit of a whole input.
+#[cfg(test)]
+fn reduce_literal_table(source: &str) -> Option<String> {
+    reduce_literal_table_within(source, &mut { MAX_FUEL })
 }
 
 #[cfg(test)]

@@ -28,8 +28,9 @@ pub(super) const MAX_TOKENS: usize = 8_000_000;
 const MAX_SCOPE_DEPTH: usize = 4096;
 /// Largest function body (in tokens) the interpreter will run.
 const MAX_BODY: usize = 4096;
-/// Interpreter steps per top-level site and in total.
+/// Interpreter steps per top-level site.
 const SITE_FUEL: usize = 200_000;
+/// Interpreter steps in a whole [`Budget`]: about three seconds.
 const TOTAL_FUEL: usize = 200_000_000;
 /// Nested interpreted calls.
 const MAX_CALL_DEPTH: usize = 12;
@@ -37,17 +38,23 @@ const MAX_CALL_DEPTH: usize = 12;
 /// Generated accessors nest a few levels; a hostile input nests until the
 /// stack overflows, which aborts the process.
 const MAX_NESTING: usize = 128;
-/// Bytes of string and array work per run: every operation that reads a
-/// whole string or array charges its length, so one cheap step cannot copy
-/// megabytes over and over.
-const MAX_WORK: usize = 256 << 20;
+/// Arrays and objects nested inside one another. Dropping a value recurses
+/// once per level, so `a=[a];` repeated would overflow the stack.
+const MAX_VALUE_DEPTH: usize = 128;
+/// Bytes of string and array work in a whole [`Budget`]: every operation that
+/// reads or builds a whole string or array charges its size, so one cheap step
+/// cannot copy, or hold, megabytes over and over.
+const MAX_WORK: usize = 512 << 20;
+/// Bytes an array element holding a string costs beyond the string itself:
+/// the slot and the string's allocation.
+const STRING_ITEM: usize = size_of::<Value>() + 24;
 /// Longest string converted to a number; any longer one is not evaluated.
 const MAX_NUMERIC_TEXT: usize = 1024;
 /// Calls a function may fail before it is no longer tried.
 const MAX_FAILURES: u32 = 24;
 const MAX_TABLE: usize = 1 << 20;
 const MAX_OBJECT: usize = 1 << 16;
-/// Characters a decoder may produce in total.
+/// Characters the decoders may produce in a whole [`Budget`].
 const MAX_DECODED: usize = 64 * 1024 * 1024;
 /// Largest rewritten source.
 const MAX_OUTPUT: usize = 48 * 1024 * 1024;
@@ -55,6 +62,51 @@ const MAX_OUTPUT: usize = 48 * 1024 * 1024;
 const MIN_DECODED: usize = 8;
 /// Or table strings substituted, for outputs without String Concealing.
 const MIN_TABLE_STRINGS: usize = 64;
+
+/// The interpreter's allowance for one input, shared by every run over it and
+/// every layer recovered from it.
+#[derive(Debug)]
+pub(super) struct Budget {
+    steps: usize,
+    /// See [`MAX_WORK`].
+    work: usize,
+    decoded: usize,
+    /// Whether running out was logged already.
+    exhausted: bool,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            steps: TOTAL_FUEL,
+            work: MAX_WORK,
+            decoded: MAX_DECODED,
+            exhausted: false,
+        }
+    }
+}
+
+impl Budget {
+    /// Take `steps` and `work`, or fail and take nothing.
+    fn take(&mut self, steps: usize, work: usize) -> Option<()> {
+        if let (Some(steps), Some(work)) =
+            (self.steps.checked_sub(steps), self.work.checked_sub(work))
+        {
+            (self.steps, self.work) = (steps, work);
+            return Some(());
+        }
+        if !self.exhausted {
+            self.exhausted = true;
+            tracing::debug!(
+                steps = self.steps,
+                work = self.work,
+                decoded = self.decoded,
+                "js-confuser interpreter budget exhausted"
+            );
+        }
+        None
+    }
+}
 
 /// A reduced source and what went into it.
 pub(super) struct Reduction {
@@ -93,15 +145,23 @@ struct Object {
     array: bool,
     items: Vec<Value>,
     props: HashMap<Rc<str>, Value>,
+    /// Levels of arrays and objects below this one; see [`MAX_VALUE_DEPTH`].
+    /// It never shrinks, so it is an upper bound.
+    depth: usize,
 }
 
 impl Object {
-    fn array(items: Vec<Value>) -> Self {
-        Self {
-            array: true,
-            items,
-            props: HashMap::new(),
-        }
+    /// An array value, or `None` if it would nest too deep.
+    fn array(items: Vec<Value>) -> Option<Value> {
+        let depth = items.iter().map(Value::depth).max().unwrap_or(0);
+        (depth <= MAX_VALUE_DEPTH).then(|| {
+            Value::Obj(Rc::new(RefCell::new(Self {
+                array: true,
+                items,
+                props: HashMap::new(),
+                depth,
+            })))
+        })
     }
 
     fn get(&self, key: &str) -> Value {
@@ -123,6 +183,10 @@ impl Object {
     }
 
     fn set(&mut self, key: &str, value: Value) -> Option<()> {
+        self.depth = self.depth.max(value.depth());
+        if self.depth > MAX_VALUE_DEPTH {
+            return None;
+        }
         if let Some(index) = array_index(key) {
             if let Some(slot) = self.items.get_mut(index) {
                 *slot = value;
@@ -363,6 +427,14 @@ impl Value {
         })
     }
 
+    /// Levels of arrays and objects this value adds to one that holds it.
+    fn depth(&self) -> usize {
+        match self {
+            Self::Obj(object) => object.borrow().depth + 1,
+            _ => 0,
+        }
+    }
+
     /// The bytes an operation reading this value in full touches.
     fn str_len(&self) -> usize {
         match self {
@@ -459,6 +531,8 @@ struct Program<'a> {
     declared: HashSet<Binding<'a>>,
     /// The scope each identifier token's name resolves to.
     binding_scope: Vec<u32>,
+    /// Tokens that name a parameter; `scope_at` holds the scope declaring it.
+    is_parameter: Vec<bool>,
     /// Identifier tokens by the binding they name, property names excluded.
     occurrences: HashMap<Binding<'a>, Vec<u32>>,
     /// Tokens that name a variable in a `var`/`let`/`const` list.
@@ -484,21 +558,27 @@ struct Program<'a> {
     alphabets: Vec<Alphabet>,
 }
 
+/// [`reduce_within`] a budget of its own.
+#[cfg(test)]
+pub(super) fn reduce(lexed: Lexed<'_>) -> Option<Reduction> {
+    reduce_within(lexed, &mut Budget::default())
+}
+
 /// Rewrite `source`, or `None` when it has no js-confuser constants to put
 /// back.
-pub(super) fn reduce(lexed: Lexed<'_>) -> Option<Reduction> {
+pub(super) fn reduce_within(lexed: Lexed<'_>, budget: &mut Budget) -> Option<Reduction> {
     let mut program = Program::new(lexed)?;
     program.find_natives();
     program.find_caches();
-    program.find_split_tables();
-    program.find_tables();
+    program.find_split_tables(budget);
+    program.find_tables(budget);
     program.find_alphabets_in_tables();
     let has_alphabet = !program.alphabets.is_empty();
     let has_lzw = program.natives.values().any(|c| *c == Callee::Lzw);
     if program.tables.is_empty() && program.named_tables.is_empty() && !has_alphabet && !has_lzw {
         return None;
     }
-    let mut run = Run::new(&program);
+    let mut run = Run::new(&program, budget);
     for text in &program.table_strings {
         run.record(&text.as_str().into());
     }
@@ -531,6 +611,7 @@ impl<'a> Program<'a> {
             scope_at: vec![0; n],
             declared: HashSet::new(),
             binding_scope: Vec::new(),
+            is_parameter: vec![false; n],
             occurrences: HashMap::new(),
             declaration_tokens: HashSet::new(),
             in_pattern: Vec::new(),
@@ -700,6 +781,9 @@ impl<'a> Program<'a> {
             for &p in params {
                 if let Some(slot) = self.scope_at.get_mut(p) {
                     *slot = scope;
+                }
+                if let Some(slot) = self.is_parameter.get_mut(p) {
+                    *slot = true;
                 }
             }
         }
@@ -921,7 +1005,11 @@ impl<'a> Program<'a> {
         let mut path = Vec::new();
         for i in 0..n {
             let target = self.scope_at.get(i).copied().unwrap_or(0);
-            if target != chain.last().copied().unwrap_or(0) {
+            // A parameter is declared by its own scope. Entering that scope
+            // would leave it again at the next `,`, and declare every other
+            // parameter each time.
+            let parameter = self.is_parameter.get(i).copied().unwrap_or(false);
+            if !parameter && target != chain.last().copied().unwrap_or(0) {
                 // Climb to the deepest scope already entered, leave every
                 // scope below it, then enter the path down to the target.
                 path.clear();
@@ -957,11 +1045,15 @@ impl<'a> Program<'a> {
                 continue;
             }
             let name = self.word(i);
-            let scope = active
-                .get(name)
-                .and_then(|s| s.last())
-                .copied()
-                .unwrap_or(0);
+            let scope = if parameter {
+                target
+            } else {
+                active
+                    .get(name)
+                    .and_then(|s| s.last())
+                    .copied()
+                    .unwrap_or(0)
+            };
             if let Some(slot) = self.binding_scope.get_mut(i) {
                 *slot = scope;
             }
@@ -1200,7 +1292,7 @@ impl<'a> Program<'a> {
     /// Bindings assigned once with an array the interpreter can build: a
     /// literal array, a rotated one, one returned by a function, or a
     /// decompressed string table. Every other use must index it.
-    fn find_tables(&mut self) {
+    fn find_tables(&mut self, budget: &mut Budget) {
         let n = self.lexed.tokens.len();
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
@@ -1230,7 +1322,7 @@ impl<'a> Program<'a> {
         for _ in 0..3 {
             let mut values = Vec::new();
             let strings = {
-                let mut run = Run::new(self);
+                let mut run = Run::new(self, budget);
                 run.body_limit = MAX_TABLE * 2;
                 for &(binding, start, end) in &candidates {
                     if self.tables.contains_key(&binding) {
@@ -1258,12 +1350,11 @@ impl<'a> Program<'a> {
     /// table is a property of a `with` scope object, split from the one
     /// LZString blob in the file, so no declaration names it. With exactly
     /// one blob, every `NAME = x.split("|")` names that table.
-    fn find_split_tables(&mut self) {
+    fn find_split_tables(&mut self, budget: &mut Budget) {
         if !self.lexed.source.contains("decompressFromUTF16") {
             return;
         }
         let n = self.lexed.tokens.len();
-        let mut budget = MAX_DECODED;
         let mut blobs = Vec::new();
         for i in 0..n {
             if self.lexed.kind(i) == Some(Kind::Str)
@@ -1274,7 +1365,7 @@ impl<'a> Program<'a> {
                     .is_some_and(|t| t.end - t.start > 64)
                 && let Some(text) = self.lexed.string(i)
                 && super::looks_utf16_compressed(&text)
-                && let Some(decoded) = super::decompress_utf16(&text, &mut budget)
+                && let Some(decoded) = super::decompress_utf16(&text, &mut budget.decoded)
             {
                 blobs.push(decoded);
                 if blobs.len() > 1 {
@@ -1285,6 +1376,10 @@ impl<'a> Program<'a> {
         let Some(blob) = blobs.pop() else {
             return;
         };
+        if blob.split('|').nth(MAX_TABLE).is_some() {
+            tracing::debug!(bytes = blob.len(), "string table has too many entries");
+            return;
+        }
         // Each `NAME = S.split("|")`, by the binding of NAME.
         // Every check is made once per binding, however many splits repeat it.
         let parameters: HashSet<Binding<'a>> = self
@@ -1478,7 +1573,10 @@ fn lzw(text: &str, budget: &mut usize) -> Option<String> {
             out.push(*out.get(old.0)?);
         }
         // oldPhrase + first unit of this phrase: contiguous in the output.
-        dict.push((old.0, old.1 + 1));
+        // No 16-bit unit names an entry past these.
+        if dict.len() < usize::from(u16::MAX) - 255 {
+            dict.push((old.0, old.1 + 1));
+        }
         old = (start, out.len() - start);
     }
     // An unpaired surrogate has no `str` form: fail rather than replace it.
@@ -1508,7 +1606,7 @@ struct Frame<'a> {
 struct Run<'p, 'a> {
     p: &'p Program<'a>,
     fuel: usize,
-    total: usize,
+    budget: &'p mut Budget,
     depth: usize,
     failures: Vec<u32>,
     successes: Vec<u32>,
@@ -1516,9 +1614,6 @@ struct Run<'p, 'a> {
     body_limit: usize,
     /// Decoder calls made while evaluating the current site.
     site_decodes: usize,
-    decoded_budget: usize,
-    /// See [`MAX_WORK`].
-    work: usize,
     /// See [`MAX_NESTING`].
     nesting: usize,
     decoded: usize,
@@ -1528,19 +1623,17 @@ struct Run<'p, 'a> {
 }
 
 impl<'p, 'a> Run<'p, 'a> {
-    fn new(p: &'p Program<'a>) -> Self {
+    fn new(p: &'p Program<'a>, budget: &'p mut Budget) -> Self {
         Self {
             p,
             fuel: SITE_FUEL,
-            total: TOTAL_FUEL,
+            budget,
             depth: 0,
             failures: vec![0; p.defs.len()],
             successes: vec![0; p.defs.len()],
             memo: HashMap::new(),
             body_limit: MAX_BODY,
             site_decodes: 0,
-            decoded_budget: MAX_DECODED,
-            work: MAX_WORK,
             nesting: 0,
             decoded: 0,
             table_strings: 0,
@@ -1550,14 +1643,17 @@ impl<'p, 'a> Run<'p, 'a> {
     }
 
     fn tick(&mut self) -> Option<()> {
-        self.fuel = self.fuel.checked_sub(1)?;
-        self.total = self.total.checked_sub(1)?;
-        Some(())
+        self.ticks(1)
+    }
+
+    /// Take `n` steps, for an operation that reads `n` tokens.
+    fn ticks(&mut self, n: usize) -> Option<()> {
+        self.fuel = self.fuel.checked_sub(n)?;
+        self.budget.take(n, 0)
     }
 
     fn charge(&mut self, bytes: usize) -> Option<()> {
-        self.work = self.work.checked_sub(bytes)?;
-        Some(())
+        self.budget.take(0, bytes)
     }
 
     /// Run `f` one nesting level deeper, failing past [`MAX_NESTING`].
@@ -1599,6 +1695,7 @@ impl<'p, 'a> Run<'p, 'a> {
         if !object.array || object.items.len() > MAX_TABLE || object.items.is_empty() {
             return None;
         }
+        self.charge(size_of_val(object.items.as_slice()))?;
         object
             .items
             .iter()
@@ -1650,7 +1747,7 @@ impl<'p, 'a> Run<'p, 'a> {
         let mut copied = 0usize;
         let mut i = 0;
         while i < n {
-            if self.total == 0 {
+            if self.budget.steps == 0 {
                 break;
             }
             if let Some((end, literal)) = self.try_site(i) {
@@ -2039,7 +2136,7 @@ impl<'p, 'a> Run<'p, 'a> {
                     let close = lx.partner(i)?;
                     let items = self.list(frame, i + 1, close, live)?;
                     let value = if live {
-                        Value::Obj(Rc::new(RefCell::new(Object::array(items))))
+                        Object::array(items)?
                     } else {
                         Value::Opaque
                     };
@@ -2063,7 +2160,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 "Infinity" => Some((Value::Num(f64::INFINITY), i + 1, Place::None, None)),
                 // A function expression is a value the interpreter never
                 // calls.
-                "function" => Some((Value::Opaque, function_end(lx, i, end)?, Place::None, None)),
+                "function" => Some((Value::Opaque, self.function_end(i, end)?, Place::None, None)),
                 _ => self.identifier(frame, i, live),
             },
         }
@@ -2224,14 +2321,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 if sep.is_empty() {
                     return None;
                 }
-                self.charge(s.len())?;
-                let items: Vec<Value> = s
-                    .split(&*sep)
-                    .take(MAX_TABLE + 1)
-                    .map(Value::from)
-                    .collect();
-                (items.len() <= MAX_TABLE)
-                    .then(|| Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
+                self.split(s, &sep)
             }
             ("join", Value::Obj(object)) => {
                 let sep = arg.text()?;
@@ -2251,6 +2341,18 @@ impl<'p, 'a> Run<'p, 'a> {
             }
             _ => None,
         }
+    }
+
+    /// The pieces of `text` as an array, charging what they will hold: a
+    /// one-byte separator makes a whole element.
+    fn split(&mut self, text: &str, separator: &str) -> Option<Value> {
+        self.charge(text.len())?;
+        let count = text.split(separator).take(MAX_TABLE + 1).count();
+        if count > MAX_TABLE {
+            return None;
+        }
+        self.charge(count * STRING_ITEM)?;
+        Object::array(text.split(separator).map(Value::from).collect())
     }
 
     fn read_place(frame: &Frame<'a>, place: &Place<'a>) -> Option<Value> {
@@ -2281,7 +2383,7 @@ impl<'p, 'a> Run<'p, 'a> {
             Callee::Base91(alphabet) => {
                 let text = first()?;
                 self.charge(text.len())?;
-                self.decoded_budget = self.decoded_budget.checked_sub(text.len())?;
+                self.budget.decoded = self.budget.decoded.checked_sub(text.len())?;
                 let bytes = base91(text.as_bytes(), self.p.alphabets.get(alphabet)?);
                 let decoded: Rc<str> = String::from_utf8(bytes).ok()?.into();
                 self.site_decodes += 1;
@@ -2290,20 +2392,22 @@ impl<'p, 'a> Run<'p, 'a> {
             Callee::Lzw => {
                 let text = first()?;
                 self.charge(text.len())?;
-                let decoded = lzw(&text, &mut self.decoded_budget)?;
+                let decoded = lzw(&text, &mut self.budget.decoded)?;
                 self.site_decodes += 1;
-                let items: Vec<Value> = decoded.split('|').map(Value::from).collect();
-                for item in &items {
-                    if let Value::Str(s) = item {
-                        self.record(s);
+                let table = self.split(&decoded, "|")?;
+                if let Value::Obj(object) = &table {
+                    for item in &object.borrow().items {
+                        if let Value::Str(s) = item {
+                            self.record(s);
+                        }
                     }
                 }
-                Some(Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
+                Some(table)
             }
             Callee::LzString => {
                 let text = first()?;
                 self.charge(text.len())?;
-                let decoded = super::decompress_utf16(&text, &mut self.decoded_budget)?;
+                let decoded = super::decompress_utf16(&text, &mut self.budget.decoded)?;
                 self.site_decodes += 1;
                 for piece in decoded.split('|') {
                     self.record(&piece.into());
@@ -2315,13 +2419,13 @@ impl<'p, 'a> Run<'p, 'a> {
                     return None;
                 };
                 let count = f64_index(args.get(1)?.number()?)?;
-                self.charge(array.borrow().items.len())?;
+                self.charge(size_of_val(array.borrow().items.as_slice()))?;
                 let mut items = array.borrow().items.clone();
                 if !items.is_empty() {
                     let len = items.len();
                     items.rotate_left(count % len);
                 }
-                Some(Value::Obj(Rc::new(RefCell::new(Object::array(items)))))
+                Object::array(items)
             }
             Callee::User(def) => {
                 if self.depth >= MAX_CALL_DEPTH || !self.callable(def) {
@@ -2346,6 +2450,7 @@ impl<'p, 'a> Run<'p, 'a> {
     fn run_function(&mut self, def: usize, mut args: Vec<Value>) -> Option<Value> {
         let p = self.p;
         let f = p.defs.get(def)?;
+        self.ticks(f.params.len())?;
         let mut frame = Frame {
             scope: Some(f.scope),
             locals: HashMap::new(),
@@ -2358,7 +2463,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 } else {
                     Vec::new()
                 };
-                Value::Obj(Rc::new(RefCell::new(Object::array(rest))))
+                Object::array(rest)?
             } else {
                 args.get(n).cloned().unwrap_or(Value::Undefined)
             };
@@ -2408,6 +2513,7 @@ impl<'p, 'a> Run<'p, 'a> {
             (Kind::Ident, "var" | "let" | "const") => {
                 let mut j = i + 1;
                 loop {
+                    self.tick()?;
                     if lx.kind(j) != Some(Kind::Ident) {
                         return None;
                     }
@@ -2440,7 +2546,7 @@ impl<'p, 'a> Run<'p, 'a> {
                 Some((Flow::Normal, skip_semicolon(lx, j, end)))
             }
             // Declarations are hoisted and resolved by scope.
-            (Kind::Ident, "function") => Some((Flow::Normal, function_end(lx, i, end)?)),
+            (Kind::Ident, "function") => Some((Flow::Normal, self.function_end(i, end)?)),
             (Kind::Ident, "if") => {
                 if !lx.is(i + 1, "(") {
                     return None;
@@ -2528,15 +2634,22 @@ impl<'p, 'a> Run<'p, 'a> {
         self.charge(stop.saturating_sub(i))?;
         Some(stop)
     }
-}
 
-/// The token after the body of the function whose keyword is at `i`.
-fn function_end(lx: &Lexed<'_>, i: usize, end: usize) -> Option<usize> {
-    let mut j = i + 1;
-    while j < end && !lx.is(j, "{") {
-        j = lx.partner(j).filter(|&p| p > j).map_or(j + 1, |p| p + 1);
+    /// The token after the body of the function whose keyword is at `i`.
+    fn function_end(&mut self, i: usize, end: usize) -> Option<usize> {
+        let lx = self.lx();
+        let mut j = i + 1;
+        while !lx.is(j, "{") {
+            // Without a body there is nothing to skip: at `end` the bracket
+            // is the enclosing one, and following it back would loop.
+            if j >= end {
+                return None;
+            }
+            self.tick()?;
+            j = lx.partner(j).filter(|&p| p > j).map_or(j + 1, |p| p + 1);
+        }
+        Some(lx.partner(j)? + 1)
     }
-    Some(lx.partner(j)? + 1)
 }
 
 fn skip_semicolon(lx: &Lexed<'_>, j: usize, end: usize) -> usize {
@@ -2859,8 +2972,9 @@ pub(super) fn describe(source: &str) -> String {
     };
     p.find_natives();
     p.find_caches();
-    p.find_split_tables();
-    p.find_tables();
+    let mut budget = Budget::default();
+    p.find_split_tables(&mut budget);
+    p.find_tables(&mut budget);
     p.find_alphabets_in_tables();
     let mut out = format!(
         "scopes {} functions {} defs {}\n",
@@ -2885,7 +2999,7 @@ pub(super) fn describe(source: &str) -> String {
     if let Ok(name) = std::env::var("UNPACK_DIAG_CALL") {
         let binding = (0, name.as_str());
         if let Some(&def) = p.functions.get(&binding) {
-            let mut run = Run::new(&p);
+            let mut run = Run::new(&p, &mut budget);
             run.fuel = SITE_FUEL;
             let r = run.call(Callee::User(def), Vec::new());
             out += &format!(
@@ -2912,7 +3026,120 @@ pub(super) fn describe(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{number_text, string_number};
+    use super::{
+        Budget, Kind, MAX_WORK, Program, TOTAL_FUEL, lex, lzw, number_text, reduce_within,
+        string_number,
+    };
+    use crate::js_confuser::{has_alphabet_literal, recover};
+
+    /// `code` in a source that passes for js-confuser output.
+    fn hostile(code: &str) -> String {
+        format!(
+            "var z='decompressFromUTF16';{code}{}",
+            " ".repeat(super::super::MIN_SOURCE)
+        )
+    }
+
+    /// The budget left after reducing `code`.
+    fn spent(code: &str) -> Budget {
+        let source = hostile(code);
+        let mut budget = Budget::default();
+        reduce_within(lex(&source, usize::MAX).unwrap(), &mut budget);
+        budget
+    }
+
+    #[test]
+    fn deeply_nested_values_are_refused_not_dropped_recursively() {
+        // Each wrapped value would be freed by one more recursive call.
+        for wrap in ["a=[a];", "a={k:a};", "a=g(a);"] {
+            let source = hostile(&format!(
+                "function g(...r){{return r}}function f(){{var a=[0];{}return 1}}var T=f();T[0];",
+                wrap.repeat(20_000)
+            ));
+            assert!(recover(source.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn unclosed_literals_are_scanned_once() {
+        // Each of these rescanned the rest of the source at every token.
+        assert!(lex(&"/[".repeat(200_000), usize::MAX).is_none());
+        for escaped in ["\\'", "\\\"", "\\`"] {
+            let junk = escaped.repeat(200_000);
+            assert!(!has_alphabet_literal(junk.as_bytes()));
+            // A quote with no close on its line does not hide the next line.
+            let alphabet: String = (b'#'..b'~')
+                .map(char::from)
+                .filter(|c| *c != '\\')
+                .collect();
+            let alphabet = alphabet.replace('\'', "!");
+            assert_eq!(alphabet.len(), 90);
+            let source = format!("\\'\\'\n'{alphabet} '");
+            assert!(has_alphabet_literal(source.as_bytes()));
+        }
+        // A division after a word that can precede a regex is still one.
+        assert!(lex("x = a.of / 2\n", usize::MAX).is_some());
+    }
+
+    #[test]
+    fn parameters_bind_to_their_function_in_linear_time() {
+        let names: Vec<String> = (0..20_000).map(|i| format!("a{i}")).collect();
+        let source = format!("var a7;function f({}){{return a7}}a7;", names.join(","));
+        let program = Program::new(lex(&source, usize::MAX).unwrap()).unwrap();
+        let scopes: Vec<u32> = (0..program.lexed.tokens.len())
+            .filter(|&i| program.lexed.kind(i) == Some(Kind::Ident) && program.word(i) == "a7")
+            .map(|i| program.binding(i).0)
+            .collect();
+        assert_eq!(scopes, [0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn every_token_read_costs_a_step() {
+        // A function without a body sent the interpreter back to the start
+        // of the enclosing one, for one step however long the scan was.
+        let left = spent(&format!(
+            "function f(){{function{};}}var T=f();T[0];",
+            " a".repeat(2000)
+        ));
+        assert!(TOTAL_FUEL - left.steps < 50_000);
+        let used = |code: &str| TOTAL_FUEL - spent(code).steps;
+        let table = "var T=['a','b'];T[0];";
+        let names = ",a".repeat(1000);
+        let calls = "g();".repeat(100);
+        let parameters = format!("{table}function g(a{names}){{return 1}}{calls}");
+        assert!(used(&parameters) >= 100_000);
+        let declarations = format!("{table}function g(){{var a{names};return 1}}{calls}");
+        assert!(used(&declarations) >= 100_000);
+    }
+
+    #[test]
+    fn array_elements_are_charged_what_they_hold() {
+        // Kilobytes of source must not hold gigabytes of one-byte elements.
+        let split = format!(
+            "function f(){{var s='||||||||||||||||';{}var r=[{}0];return 1}}var T=f();T[0];",
+            "s=s+s;".repeat(11),
+            "s.split('|'),".repeat(3)
+        );
+        let left = spent(&split);
+        assert!(MAX_WORK - left.work > 3 * 32_768 * size_of::<super::Value>());
+        assert!(left.work > 0);
+        // A 16-bit unit cannot name more entries than the dictionary keeps.
+        let text = "ab".repeat(50_000);
+        assert_eq!(lzw(&text, &mut 0), Some(text));
+    }
+
+    #[test]
+    fn runs_share_one_budget() {
+        let source = hostile("var T=['a','b'];T[0];function g(){return 1}g();");
+        let mut budget = Budget::default();
+        reduce_within(lex(&source, usize::MAX).unwrap(), &mut budget);
+        let first = budget.steps;
+        assert!(first < TOTAL_FUEL);
+        reduce_within(lex(&source, usize::MAX).unwrap(), &mut budget);
+        assert_eq!(first - budget.steps, TOTAL_FUEL - first);
+        assert!(budget.take(TOTAL_FUEL, 0).is_none());
+        assert!(budget.exhausted);
+    }
 
     #[test]
     fn numbers_print_as_javascript_prints_them() {

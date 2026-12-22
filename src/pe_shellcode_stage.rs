@@ -23,6 +23,12 @@ use crate::primitives::{u32_le, u64_le};
 const MAX_HOST_BYTES: usize = 256 * 1024 * 1024;
 /// Total non-executable section bytes scanned per PE.
 const MAX_SCAN_BYTES: usize = 128 * 1024 * 1024;
+/// Section bytes always scanned, however small the file. Section headers may
+/// overlap, so a small file can declare far more than it holds.
+const MIN_SCAN_BUDGET: usize = 16 * 1024 * 1024;
+/// Total bytes decrypted per host, rejected candidates included: any number
+/// of call sites can name one large payload.
+const MAX_DECRYPT_BYTES: usize = 256 * 1024 * 1024;
 /// Minimum encrypted stage payload size.
 const MIN_STAGE_BYTES: usize = 64;
 /// Maximum encrypted stage payload size.
@@ -63,7 +69,11 @@ pub fn recover_from_pe(data: &[u8]) -> Vec<RecoveredStage> {
     }
 
     let mut out = Vec::new();
-    let mut scan_budget = MAX_SCAN_BYTES;
+    let mut scan_budget = data
+        .len()
+        .saturating_mul(4)
+        .clamp(MIN_SCAN_BUDGET, MAX_SCAN_BYTES);
+    let mut decrypt_budget = MAX_DECRYPT_BYTES;
 
     for section in pe.sections.iter().filter(|s| !s.executable) {
         if out.len() >= MAX_RECOVERED {
@@ -86,9 +96,11 @@ pub fn recover_from_pe(data: &[u8]) -> Vec<RecoveredStage> {
                 break;
             };
             let pos = search_from.saturating_add(rel_e8);
-            if let Some((stage2, consumed)) = try_decode_call_pop_stage(bytes, pos) {
+            if let Some((stage2, consumed)) =
+                try_decode_call_pop_stage(bytes, pos, &mut decrypt_budget)
+            {
                 let host_offset = section.offset.saturating_add(pos);
-                let stage3 = recover_stack_xor_stage(&stage2);
+                let stage3 = recover_stack_xor_stage(&stage2, &mut decrypt_budget);
                 out.push(RecoveredStage {
                     offset: host_offset,
                     method: "pe-shellcode-stage",
@@ -120,8 +132,9 @@ pub fn recover_from_shellcode(data: &[u8]) -> Vec<RecoveredStage> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some((stage2, _)) = try_decode_call_pop_stage(data, 0) {
-        let stage3 = recover_stack_xor_stage(&stage2);
+    let mut decrypt_budget = MAX_DECRYPT_BYTES;
+    if let Some((stage2, _)) = try_decode_call_pop_stage(data, 0, &mut decrypt_budget) {
+        let stage3 = recover_stack_xor_stage(&stage2, &mut decrypt_budget);
         out.push(RecoveredStage {
             offset: 0,
             method: "pe-shellcode-stage",
@@ -136,7 +149,7 @@ pub fn recover_from_shellcode(data: &[u8]) -> Vec<RecoveredStage> {
         }
         return out;
     }
-    if let Some(stage3) = recover_stack_xor_stage(data) {
+    if let Some(stage3) = recover_stack_xor_stage(data, &mut decrypt_budget) {
         out.push(RecoveredStage {
             offset: 0,
             method: "shellcode-stack-xor",
@@ -148,7 +161,11 @@ pub fn recover_from_shellcode(data: &[u8]) -> Vec<RecoveredStage> {
 
 /// Attempt to decode a self-modifying `call +N` / `pop reg` / rolling-XOR
 /// stage starting at `section[start]`. Returns `(decrypted_stage, span_len)`.
-fn try_decode_call_pop_stage(section: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+fn try_decode_call_pop_stage(
+    section: &[u8],
+    start: usize,
+    decrypt_budget: &mut usize,
+) -> Option<(Vec<u8>, usize)> {
     if section.get(start) != Some(&0xE8) {
         return None;
     }
@@ -224,6 +241,7 @@ fn try_decode_call_pop_stage(section: &[u8], start: usize) -> Option<(Vec<u8>, u
     }
 
     let encrypted = section.get(plain_start..plain_end)?;
+    charge(decrypt_budget, encrypted.len())?;
     let decrypted = decrypt_rolling(encrypted, loop_spec);
     if !looks_like_valid_stage(&decrypted) {
         return None;
@@ -848,6 +866,16 @@ fn skip_sib_mem_op(buf: &[u8], modrm_pos: usize) -> Option<usize> {
     }
 }
 
+/// Take `len` bytes from the decryption budget; `None` once it is spent.
+fn charge(budget: &mut usize, len: usize) -> Option<()> {
+    let Some(left) = budget.checked_sub(len) else {
+        tracing::debug!(len, "shellcode stage decryption budget exhausted");
+        return None;
+    };
+    *budget = left;
+    Some(())
+}
+
 fn decrypt_rolling(encrypted: &[u8], spec: RollingLoop) -> Vec<u8> {
     let mut out = encrypted.to_vec();
     let mut key = spec.init_key;
@@ -882,7 +910,7 @@ fn decrypt_rolling(encrypted: &[u8], spec: RollingLoop) -> Vec<u8> {
 
 /// Recover an inner stage from a Stage 2 shellcode blob of the shape:
 /// `[0..=16 prefix bytes] E9 <rel32> <encrypted payload> <stub with stack XOR key>`.
-fn recover_stack_xor_stage(stage: &[u8]) -> Option<Vec<u8>> {
+fn recover_stack_xor_stage(stage: &[u8], decrypt_budget: &mut usize) -> Option<Vec<u8>> {
     if stage.len() < 512 || stage.len() > MAX_STAGE_BYTES {
         return None;
     }
@@ -911,6 +939,7 @@ fn recover_stack_xor_stage(stage: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
 
+        charge(decrypt_budget, encrypted.len())?;
         // Full decryption + secondary validation on the full output.
         let mut plain = Vec::with_capacity(encrypted.len());
         for (idx, &eb) in encrypted.iter().enumerate() {
@@ -1554,5 +1583,17 @@ mod tests {
 
         // Truncation mid-stage fails closed without panic.
         assert!(recover_from_pe(&pe[..0x3_2000]).is_empty());
+    }
+
+    #[test]
+    fn decryption_stops_when_the_budget_is_spent() {
+        let (stage1, stage2, stage3) = build_synthetic_two_layer_stage();
+        let mut budget = stage2.len();
+        assert!(try_decode_call_pop_stage(&stage1, 0, &mut budget).is_some());
+        assert_eq!(budget, 0);
+        assert!(try_decode_call_pop_stage(&stage1, 0, &mut budget).is_none());
+        assert!(recover_stack_xor_stage(&stage2, &mut budget).is_none());
+        budget = stage3.len();
+        assert_eq!(recover_stack_xor_stage(&stage2, &mut budget), Some(stage3));
     }
 }

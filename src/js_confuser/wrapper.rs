@@ -85,7 +85,7 @@ fn arguments(bytes: &[u8], mut i: usize) -> Option<(Vec<String>, usize)> {
             if !matches!(quote, b'"' | b'\'') {
                 return None;
             }
-            let end = string_end(bytes, i, quote)?;
+            let end = string_end(bytes, i, quote).ok()?;
             let body = std::str::from_utf8(bytes.get(i + 1..end - 1)?).ok()?;
             value.push_str(&crate::script::decode_escapes(body));
             i = skip_space(bytes, end);

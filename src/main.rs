@@ -4,12 +4,14 @@
 //! the recovered files in turn up to `--depth` layers. Nothing is executed.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fmt::Write as _;
+use std::ffi::OsString;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use unpack::printable;
 
 const USAGE: &str = "usage: unpack [options] <file>...
 
@@ -25,6 +27,7 @@ options:
       --json           print the manifest as JSON on stdout
       --list           list the methods and what each recovers
   -h, --help           show this help
+      --               treat every later argument as a file
 
 exit status: 0 when something was recovered, 1 when nothing was, 2 on error.";
 
@@ -47,7 +50,10 @@ enum Command {
     Help,
 }
 
-fn parse(mut words: impl Iterator<Item = String>) -> Result<Command, String> {
+/// Parse the command line. File names may be any bytes the system allows:
+/// samples choose their own names, so one that is not UTF-8 is not an error.
+fn parse(words: impl Iterator<Item = impl Into<OsString>>) -> Result<Command, String> {
+    let mut words = words.map(Into::into);
     let mut args = Args {
         files: Vec::new(),
         out: None,
@@ -57,25 +63,30 @@ fn parse(mut words: impl Iterator<Item = String>) -> Result<Command, String> {
         json: false,
     };
     while let Some(arg) = words.next() {
-        let mut value = |name: &str| words.next().ok_or(format!("{name} needs a value"));
-        match arg.as_str() {
+        // Lossy text is only compared with options; files keep `arg` itself.
+        let flag = arg.to_string_lossy().into_owned();
+        let mut value = || words.next().ok_or(format!("{flag} needs a value"));
+        let number = |value: OsString| {
+            let text = value.to_string_lossy();
+            text.parse::<u64>().map_err(|e| format!("{flag}: {e}"))
+        };
+        match flag.as_str() {
+            "--" => {
+                args.files.extend(words.by_ref().map(PathBuf::from));
+            }
             "-h" | "--help" => return Ok(Command::Help),
             "--list" => return Ok(Command::List),
             "--json" => args.json = true,
             "--no-nrv-image" => args.options.nrv_memory_image = false,
-            "-o" | "--out" => args.out = Some(PathBuf::from(value(&arg)?)),
+            "-o" | "--out" => args.out = Some(PathBuf::from(value()?)),
             "-d" | "--depth" => {
-                args.depth = value(&arg)?.parse().map_err(|e| format!("--depth: {e}"))?;
+                args.depth = usize::try_from(number(value()?)?).unwrap_or(usize::MAX);
             }
-            "--max-bytes" => {
-                args.max_bytes = value(&arg)?
-                    .parse()
-                    .map_err(|e| format!("--max-bytes: {e}"))?;
-            }
+            "--max-bytes" => args.max_bytes = number(value()?)?,
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option {flag}"));
             }
-            file => args.files.push(PathBuf::from(file)),
+            _ => args.files.push(PathBuf::from(arg)),
         }
     }
     if args.files.is_empty() {
@@ -93,6 +104,8 @@ struct Writer {
     /// Paths written so far, lower-cased: on a case-insensitive file system
     /// two names differing only in case are one file.
     paths: HashSet<String>,
+    /// The same files as the file system names them.
+    created: HashSet<PathBuf>,
     recovered: usize,
 }
 
@@ -143,9 +156,7 @@ impl Writer {
             }
             let child = format!("{name}!{}", file.name);
             std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-            let path = self.unique(dir, &sanitize(&child));
-            std::fs::write(&path, &file.data)
-                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            let path = self.write(dir, &sanitize(&child), &file.data)?;
             self.written = self.written.saturating_add(size);
             self.recovered += 1;
             entries.push(json!({
@@ -161,14 +172,48 @@ impl Writer {
         Ok(())
     }
 
+    /// Write `data` to a new file in `dir` named after `file`, and return its
+    /// path. A file left by an earlier run is replaced, never written through:
+    /// a sample's archive can plant a link here under a name it predicts.
+    fn write(&mut self, dir: &Path, file: &str, data: &[u8]) -> Result<PathBuf, String> {
+        loop {
+            let path = self.unique(dir, file);
+            let failed = |e: io::Error| format!("writing {}: {e}", path.display());
+            let create = || std::fs::File::create_new(&path);
+            let mut out = match create() {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // The file system can equate names `unique` holds apart,
+                    // such as two Unicode normalizations of one word.
+                    if std::fs::canonicalize(&path).is_ok_and(|p| self.created.contains(&p)) {
+                        continue;
+                    }
+                    std::fs::remove_file(&path).map_err(failed)?;
+                    create()
+                }
+                created => created,
+            }
+            .map_err(failed)?;
+            out.write_all(data).map_err(failed)?;
+            self.created
+                .insert(std::fs::canonicalize(&path).map_err(failed)?);
+            return Ok(path);
+        }
+    }
+
     /// A path for `file` in `dir` that nothing written this run holds, so
     /// one recovered file never overwrites another: `stem~N.ext` on a clash.
     fn unique(&mut self, dir: &Path, file: &str) -> PathBuf {
         let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
         let mut path = dir.join(file);
-        let mut n = 0u64;
+        let mut n = 0usize;
         while !self.paths.insert(path.to_string_lossy().to_lowercase()) {
-            n += 1;
+            // Past a few clashes, skip ahead: a sample can repeat one name
+            // many thousands of times.
+            n = if n < 16 {
+                n + 1
+            } else {
+                (n + 1).max(self.paths.len())
+            };
             path = dir.join(if ext.is_empty() {
                 format!("{stem}~{n}")
             } else {
@@ -192,8 +237,7 @@ fn sanitize(name: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' => '_',
-            c if c.is_control() => '_',
-            c => c,
+            c => printable(c),
         })
         .collect();
     let start = flat.len().saturating_sub(MAX_FILE_NAME);
@@ -217,6 +261,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         max_bytes: args.max_bytes,
         seen: BTreeSet::new(),
         paths: HashSet::new(),
+        created: HashSet::new(),
         recovered: 0,
     };
     for input in &args.files {
@@ -226,6 +271,14 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             dir.push(".unpacked");
             PathBuf::from(dir)
         });
+        // The default directory's name is predictable, so whoever supplied the
+        // sample could have supplied a link there too. `--out` is the user's.
+        if args.out.is_none() && dir.is_symlink() {
+            return Err(format!(
+                "{} is a symbolic link; use --out to write through it",
+                dir.display()
+            ));
+        }
         let name = input.file_name().map_or_else(
             || input.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -236,23 +289,22 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
         // The directory exists only when something was written to it.
         if dir.is_dir() {
-            let path = writer.unique(&dir, "manifest.json");
-            std::fs::write(&path, &text).map_err(|e| format!("writing {}: {e}", path.display()))?;
+            writer.write(&dir, "manifest.json", text.as_bytes())?;
         }
         if args.json {
             println!("{text}");
         } else {
             let mut summary = String::new();
             for entry in &entries {
-                if let Some(path) = entry.get("path").and_then(Value::as_str) {
-                    let _ = writeln!(summary, "{path}  ({})", entry["method"]);
+                let line = if let Some(path) = entry.get("path").and_then(Value::as_str) {
+                    format!("{path}  ({})", entry["method"])
                 } else if let Some(reason) = entry.get("failed").and_then(Value::as_str) {
-                    let _ = writeln!(
-                        summary,
-                        "{}: {} failed: {reason}",
-                        entry["source"], entry["method"]
-                    );
-                }
+                    format!("{}: {} failed: {reason}", entry["source"], entry["method"])
+                } else {
+                    continue;
+                };
+                summary.extend(line.chars().map(printable));
+                summary.push('\n');
             }
             print!("{summary}");
         }
@@ -265,7 +317,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
-    match parse(std::env::args().skip(1)) {
+    match parse(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -277,10 +329,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Unpack(args)) => run(&args).unwrap_or_else(|error| {
+            let error: String = error.chars().map(printable).collect();
             eprintln!("unpack: {error}");
             ExitCode::from(2)
         }),
         Err(error) => {
+            let error: String = error.chars().map(printable).collect();
             eprintln!("unpack: {error}\n\n{USAGE}");
             ExitCode::from(2)
         }
@@ -308,6 +362,63 @@ mod tests {
         assert!(args(&[]).is_err());
         assert!(args(&["--bogus", "a"]).is_err());
         assert!(args(&["--depth"]).is_err());
+        assert!(args(&["--depth", "-1", "a"]).is_err());
+        let Ok(Command::Unpack(a)) = args(&["--json", "--", "-o", "--list"]) else {
+            panic!("expected an unpack command");
+        };
+        assert_eq!(a.files, [PathBuf::from("-o"), PathBuf::from("--list")]);
+        assert!(args(&["--"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_need_not_be_utf8() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let name = OsString::from_vec(b"\xffa.exe".to_vec());
+        let Ok(Command::Unpack(a)) = parse([name.clone()].into_iter()) else {
+            panic!("expected an unpack command");
+        };
+        assert_eq!(a.files, [PathBuf::from(name)]);
+    }
+
+    /// Links planted where output goes are replaced, not written through,
+    /// and names the file system equates do not overwrite one another.
+    #[cfg(unix)]
+    #[test]
+    fn output_is_never_written_through_a_planted_link() {
+        let dir = std::env::temp_dir().join(format!("unpack-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        for name in ["manifest.json", "a!x"] {
+            std::os::unix::fs::symlink(&victim, out.join(name)).unwrap();
+        }
+        let mut writer = Writer {
+            written: 0,
+            max_bytes: 0,
+            seen: BTreeSet::new(),
+            paths: HashSet::new(),
+            created: HashSet::new(),
+            recovered: 0,
+        };
+        let names = ["manifest.json", "a!x", "a!x", "caf\u{e9}", "cafe\u{301}"];
+        let paths = names.map(|name| writer.write(&out, name, name.as_bytes()).unwrap());
+        for (path, name) in paths.iter().zip(names) {
+            assert!(!path.is_symlink());
+            assert_eq!(std::fs::read(path).unwrap(), name.as_bytes());
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        // A linked default output directory is refused.
+        let sample = dir.join("s");
+        std::fs::write(&sample, "plain text").unwrap();
+        std::os::unix::fs::symlink(&out, dir.join("s.unpacked")).unwrap();
+        let Ok(Command::Unpack(a)) = parse([sample].into_iter()) else {
+            panic!("expected an unpack command");
+        };
+        assert!(run(&a).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -320,6 +431,7 @@ mod tests {
         assert!(!sanitize("..\\x").contains('\\'));
         assert_eq!(sanitize("a\nb\x1b[2J\0"), "a_b_[2J_");
         assert_eq!(sanitize("..."), "_");
+        assert_eq!(sanitize("a\u{202e}exe.txt\u{9b}2J"), "a_exe.txt_2J");
         let long = format!("{}!x.pyc", "é".repeat(300));
         let short = sanitize(&long);
         assert!(short.len() <= MAX_FILE_NAME && short.ends_with("!x.pyc"));
@@ -332,6 +444,7 @@ mod tests {
             max_bytes: 0,
             seen: BTreeSet::new(),
             paths: HashSet::new(),
+            created: HashSet::new(),
             recovered: 0,
         };
         let dir = Path::new("out");

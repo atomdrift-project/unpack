@@ -19,6 +19,14 @@ pub(crate) fn u64_le(b: &[u8], at: usize) -> Option<u64> {
     ))
 }
 
+/// Most bytes to unpack from an input of `len` bytes: 32 times its size, at
+/// least 256 MiB and at most `max`. Real bundles compress far less than that;
+/// a few KB declaring gigabytes is a bomb, and running out of memory aborts
+/// the process.
+pub(crate) fn output_cap(len: usize, max: usize) -> usize {
+    len.saturating_mul(32).max(256 * 1024 * 1024).min(max)
+}
+
 /// Decode ASCII hex pairs; `None` on odd length or a non-hex digit.
 pub(crate) fn unhex(b: &[u8]) -> Option<Vec<u8>> {
     let (pairs, rest) = b.as_chunks::<2>();

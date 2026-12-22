@@ -38,15 +38,19 @@ fn children(node: Node<'_>) -> Vec<Node<'_>> {
         .filter(|n| n.kind() != "comment")
         .collect()
 }
-fn nodes(root: Node<'_>) -> Option<Vec<Node<'_>>> {
-    let mut pending = vec![root];
+/// Every named node under `root` but comments, each with the index of its
+/// parent (the root's is its own). `Node::parent` searches down from the
+/// root, so calling it for each of many uses takes quadratic time.
+fn nodes(root: Node<'_>) -> Option<Vec<(Node<'_>, usize)>> {
+    let mut pending = vec![(root, 0)];
     let mut result = Vec::new();
-    while let Some(node) = pending.pop() {
+    while let Some((node, parent)) = pending.pop() {
         if result.len() >= MAX_NODES {
             return None;
         }
-        pending.extend(children(node));
-        result.push(node);
+        let index = result.len();
+        pending.extend(children(node).into_iter().map(|child| (child, index)));
+        result.push((node, parent));
     }
     Some(result)
 }
@@ -133,6 +137,8 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
     let all = nodes(tree.root_node())?;
     let mut edits = Vec::<(usize, usize, String)>::new();
     let mut fuel = 8_000_000usize;
+    // Bytes the kept edits insert. One long string can be read many times.
+    let mut inserted = 0usize;
     for declaration in children(tree.root_node()) {
         if !matches!(
             declaration.kind(),
@@ -167,7 +173,8 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
             let name_text = text(name, source)?;
             let mut uses = Vec::new();
             let mut valid = true;
-            for node in &all {
+            let mut added = 0usize;
+            for &(node, parent) in &all {
                 fuel = fuel.checked_sub(1)?;
                 // Shorthand properties read or write the array by name too.
                 if !matches!(
@@ -175,12 +182,12 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
                     "identifier"
                         | "shorthand_property_identifier"
                         | "shorthand_property_identifier_pattern"
-                ) || text(*node, source) != Some(name_text)
+                ) || text(node, source) != Some(name_text)
                     || node.id() == name.id()
                 {
                     continue;
                 }
-                let Some(parent) = node.parent() else {
+                let Some(&(parent, grandparent)) = all.get(parent) else {
                     valid = false;
                     break;
                 };
@@ -192,7 +199,10 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
                     valid = false;
                     break;
                 }
-                if parent.parent().is_some_and(|p| written(p, parent, source)) {
+                if all
+                    .get(grandparent)
+                    .is_some_and(|&(p, _)| written(p, parent, source))
+                {
                     valid = false;
                     break;
                 }
@@ -207,13 +217,22 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
                     valid = false;
                     break;
                 };
-                uses.push((
-                    parent.start_byte(),
-                    parent.end_byte(),
-                    serde_json::to_string(item).ok()?,
-                ));
+                // Quoted text is never shorter. Past the limit nothing more is
+                // stored, but a later use can still rule the table out.
+                added = added.saturating_add(item.len());
+                if inserted.saturating_add(added) <= MAX_SOURCE {
+                    uses.push((
+                        parent.start_byte(),
+                        parent.end_byte(),
+                        serde_json::to_string(item).ok()?,
+                    ));
+                }
             }
             if valid {
+                inserted = inserted.saturating_add(added);
+                if inserted > MAX_SOURCE {
+                    return None;
+                }
                 edits.extend(uses);
             }
         }
@@ -309,7 +328,7 @@ fn decoder_body(function: Node<'_>, source: &str) -> Option<String> {
 /// One Packer layer of `source`, parsed into `tree`.
 fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
     let (canonical, simple) = DECODERS.as_ref()?;
-    for call in nodes(tree.root_node())? {
+    for (call, _) in nodes(tree.root_node())? {
         if call.kind() != "call_expression"
             || call
                 .child_by_field_name("function")
@@ -659,5 +678,26 @@ mod tests {
         );
         assert!(constant_tables("var t=['a','b'];unknown(t);console.log(t[1]);").is_none());
         assert!(decode(&"x".repeat(MAX_SOURCE + 1)).is_none());
+    }
+
+    /// Rendering every read before checking the total stored gigabytes.
+    #[test]
+    fn many_reads_of_one_long_string_stop_at_the_limit() {
+        let table = |reads: usize| {
+            format!(
+                "var t=[\"{}\"];{}",
+                "a".repeat(100_000),
+                "t[0];".repeat(reads)
+            )
+        };
+        assert!(constant_tables(&table(2)).is_some());
+        assert_eq!(constant_tables(&table(5_000)), None);
+    }
+
+    #[test]
+    fn deep_uses_are_still_checked_for_writes() {
+        let nested = |tail: &str| format!("var t=[\"a\"];x=t[0]{}{tail}", "+t[0]".repeat(5_000));
+        assert!(constant_tables(&nested(";")).is_some());
+        assert_eq!(constant_tables(&nested(";t[0]=1;")), None);
     }
 }

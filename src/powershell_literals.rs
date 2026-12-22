@@ -9,8 +9,13 @@ use regex::Regex;
 #[derive(Clone, Copy)]
 struct Rational(i128, i128);
 
+/// Arithmetic steps one script may take: bytes parsed and reduction steps.
+/// Expressions that never become an integer are evaluated again each pass,
+/// and reducing two large coprime numbers takes hundreds of steps.
+const MAX_STEPS: usize = 32_000_000;
+
 impl Rational {
-    fn new(mut n: i128, mut d: i128) -> Option<Self> {
+    fn new(mut n: i128, mut d: i128, steps: &mut usize) -> Option<Self> {
         if d == 0 {
             return None;
         }
@@ -20,25 +25,28 @@ impl Rational {
         }
         let (mut a, mut b) = (n.checked_abs()?, d);
         while b != 0 {
+            *steps = steps.checked_sub(1)?;
             (a, b) = (b, a % b);
         }
         Some(Self(n / a, d / a))
     }
 
-    fn combine(self, rhs: Self, op: u8) -> Option<Self> {
+    fn combine(self, rhs: Self, op: u8, steps: &mut usize) -> Option<Self> {
         let Self(a, b) = self;
         let Self(c, d) = rhs;
         match op {
             b'+' => Self::new(
                 a.checked_mul(d)?.checked_add(c.checked_mul(b)?)?,
                 b.checked_mul(d)?,
+                steps,
             ),
             b'-' => Self::new(
                 a.checked_mul(d)?.checked_sub(c.checked_mul(b)?)?,
                 b.checked_mul(d)?,
+                steps,
             ),
-            b'*' => Self::new(a.checked_mul(c)?, b.checked_mul(d)?),
-            b'/' => Self::new(a.checked_mul(d)?, b.checked_mul(c)?),
+            b'*' => Self::new(a.checked_mul(c)?, b.checked_mul(d)?, steps),
+            b'/' => Self::new(a.checked_mul(d)?, b.checked_mul(c)?, steps),
             _ => None,
         }
     }
@@ -47,6 +55,7 @@ impl Rational {
 struct Arithmetic<'a> {
     bytes: &'a [u8],
     pos: usize,
+    steps: &'a mut usize,
 }
 
 impl Arithmetic<'_> {
@@ -68,7 +77,7 @@ impl Arithmetic<'_> {
                 break;
             };
             self.pos += 1;
-            left = left.combine(self.product(depth)?, op)?;
+            left = left.combine(self.product(depth)?, op, self.steps)?;
         }
         Some(left)
     }
@@ -81,7 +90,7 @@ impl Arithmetic<'_> {
                 break;
             };
             self.pos += 1;
-            left = left.combine(self.value(depth)?, op)?;
+            left = left.combine(self.value(depth)?, op, self.steps)?;
         }
         Some(left)
     }
@@ -130,29 +139,31 @@ impl Arithmetic<'_> {
                 if digits == 0 {
                     return None;
                 }
-                Rational::new(n, d)
+                Rational::new(n, d, self.steps)
             }
         }
     }
 }
 
-fn integer_literal(expression: &str) -> Option<i128> {
+fn integer_literal(expression: &str, steps: &mut usize) -> Option<i128> {
+    *steps = steps.checked_sub(expression.len())?;
     let mut parser = Arithmetic {
         bytes: expression.as_bytes(),
         pos: 0,
+        steps,
     };
     let Rational(n, d) = parser.expression(0)?;
     parser.whitespace();
     (parser.pos == parser.bytes.len() && d == 1).then_some(n)
 }
 
-fn character_string(numbers: &str) -> Option<String> {
+fn character_string(numbers: &str, steps: &mut usize) -> Option<String> {
     if numbers.len() > 262_144 {
         return None;
     }
     let units = numbers
         .split(',')
-        .map(|part| integer_literal(part).and_then(|n| u16::try_from(n).ok()))
+        .map(|part| integer_literal(part, steps).and_then(|n| u16::try_from(n).ok()))
         .collect::<Option<Vec<_>>>()?;
     if units.len() > 65_536 {
         return None;
@@ -169,6 +180,10 @@ fn quote(value: &str) -> String {
 const MAX_RENDERED: usize = 4 * 1024 * 1024;
 /// Most registered string-type aliases matched in constructor calls.
 const MAX_STRING_TYPES: usize = 64;
+
+/// Longest type alias resolved; a pattern built from a longer one could pass
+/// the size limit for regexes, and lose every other alias with it.
+const MAX_ALIAS: usize = 256;
 
 /// `replacement`, when what it adds over `original` fits in `room`.
 fn charge(room: &mut usize, original: &str, replacement: String) -> Option<String> {
@@ -210,6 +225,7 @@ pub fn recover(data: &[u8]) -> Option<String> {
     let mut types = HashMap::<String, String>::new();
     let mut rendered = source.to_string();
     let mut count = 0;
+    let mut steps = MAX_STEPS;
     // The constructor pattern names the string types; rebuilt when they change.
     let mut constructor: Option<(String, Regex)> = None;
     for _ in 0..64 {
@@ -223,7 +239,7 @@ pub fn recover(data: &[u8]) -> Option<String> {
                 {
                     return c[0].to_string();
                 }
-                match integer_literal(&c[1]) {
+                match integer_literal(&c[1], &mut steps) {
                     Some(n) if attached(&rendered, start) => format!("({n})"),
                     Some(n) => n.to_string(),
                     None => c[0].to_string(),
@@ -232,7 +248,7 @@ pub fn recover(data: &[u8]) -> Option<String> {
             .into_owned();
         rendered = joined
             .replace_all(&rendered, |c: &regex::Captures<'_>| {
-                character_string(&c[1]).map_or_else(
+                character_string(&c[1], &mut steps).map_or_else(
                     || c[0].to_string(),
                     |s| {
                         count += 1;
@@ -251,7 +267,7 @@ pub fn recover(data: &[u8]) -> Option<String> {
                 {
                     return c[0].to_string();
                 }
-                character_string(&c[1]).map_or_else(
+                character_string(&c[1], &mut steps).map_or_else(
                     || c[0].to_string(),
                     |s| {
                         count += 1;
@@ -264,6 +280,9 @@ pub fn recover(data: &[u8]) -> Option<String> {
             aliases.insert(c[1].to_ascii_lowercase(), c[2].to_ascii_lowercase());
         }
         for c in type_alias.captures_iter(&rendered) {
+            if c[1].len() > MAX_ALIAS {
+                continue;
+            }
             types.insert(c[1].to_ascii_lowercase(), c[2].to_string());
         }
         let mut aliases_of_string: Vec<_> = types
@@ -293,7 +312,7 @@ pub fn recover(data: &[u8]) -> Option<String> {
         };
         rendered = pattern
             .replace_all(&rendered, |c: &regex::Captures<'_>| {
-                character_string(&c[1]).map_or_else(
+                character_string(&c[1], &mut steps).map_or_else(
                     || c[0].to_string(),
                     |s| {
                         count += 1;
@@ -381,9 +400,12 @@ mod tests {
         );
         let two = script.lines().take(2).collect::<Vec<_>>().join("\n");
         assert_eq!(recover(two.as_bytes()), None, "fewer than three tables");
-        assert_eq!(integer_literal("(7*6)/2+0.5*2"), Some(22));
-        assert_eq!(integer_literal("1/3"), None);
-        assert_eq!(integer_literal("1/0"), None);
+        assert_eq!(
+            integer_literal("(7*6)/2+0.5*2", &mut { MAX_STEPS }),
+            Some(22)
+        );
+        assert_eq!(integer_literal("1/3", &mut { MAX_STEPS }), None);
+        assert_eq!(integer_literal("1/0", &mut { MAX_STEPS }), None);
     }
 
     #[test]
@@ -397,5 +419,30 @@ mod tests {
         let alias = format!("&('set-alias') x ('{}')\n", "y".repeat(65_536));
         let bomb = format!("{tables}{alias}{}", "x ".repeat(100_000));
         assert_eq!(recover(bomb.as_bytes()), None);
+    }
+
+    const TABLES: &str = "[char[]]@(65,66,67) -join ''\n";
+
+    #[test]
+    fn a_long_type_alias_does_not_hide_the_tables() {
+        let source = format!(
+            "{}::Add('{}',[type]'string')",
+            TABLES.repeat(3),
+            "k".repeat(100_000)
+        );
+        assert!(recover(source.as_bytes()).is_some_and(|text| text.contains("'ABC'")));
+    }
+
+    /// Reducing two consecutive Fibonacci numbers takes the most steps.
+    #[test]
+    fn arithmetic_is_charged_for_its_reductions() {
+        let (mut a, mut b) = (1i128, 1i128);
+        while b < i128::MAX / 4 {
+            (a, b) = (b, a + b);
+        }
+        let mut steps = MAX_STEPS;
+        assert_eq!(integer_literal(&format!("{b}/{a}*1*1"), &mut steps), None);
+        assert!(MAX_STEPS - steps > 500);
+        assert_eq!(integer_literal("1+1", &mut 2), None);
     }
 }

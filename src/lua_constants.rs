@@ -309,4 +309,92 @@ mod tests {
         let js_tree = crate::script::javascript(js).unwrap();
         assert!(decode(js, &js_tree).is_none());
     }
+
+    /// The folded source, from a tree the test thread's 2 MiB stack holds.
+    fn fold(source: &str) -> String {
+        let tree = parse(source).expect("syntax tree");
+        constants::recover(&tree, source, None).source
+    }
+
+    #[test]
+    fn deeply_nested_values_do_not_overflow_the_stack() {
+        // Each loop nests one value per iteration; dropping them recursively
+        // aborted the process.
+        for step in [
+            "local u={} table.insert(u,t) t=u",
+            "t={function() return t end}",
+        ] {
+            let source = format!(
+                "local t={{1}} for i=1,20000 do {step} end t=nil local done=1+1 return done"
+            );
+            assert!(fold(&source).contains("local done=(2)"), "{step}");
+        }
+    }
+
+    #[test]
+    fn loops_are_charged_for_the_bodies_they_enter() {
+        // Each finishes only because the body is read once; every one of
+        // these reread thousands of nodes per iteration.
+        let locals: String = (0..500).map(|i| format!("local a{i} ")).collect();
+        let bodies = [
+            format!("for j=1,0 do {locals} end"),
+            format!("g=function() {} end", "x=1 ".repeat(500)),
+            "x=h()".to_owned(),
+        ];
+        for body in bodies {
+            let source = format!(
+                "local function h() for i=1,0 do local a={{{}}} end return 1 end
+                 local t={{1}} local g=1 local x=1
+                 for i=1,3000 do {body} end local done=x+1",
+                "1,".repeat(900)
+            );
+            assert!(fold(&source).contains("local done=(2)"), "{body}");
+        }
+    }
+
+    #[test]
+    fn nested_callbacks_are_inspected_once() {
+        // Inspecting each level twice took 2^24 visits.
+        let source = format!(
+            "{}local done=1+1 {}",
+            "f(function() ".repeat(24),
+            "end) ".repeat(24)
+        );
+        assert!(fold(&source).contains("local done=(2)"));
+    }
+
+    #[test]
+    fn scopes_share_strings_and_library_names_stay_short() {
+        // Forty nested scopes hold 200 names for one 128 KiB string.
+        let names =
+            |value: &str| -> String { (0..200).map(|i| format!("a{i}={value} ")).collect() };
+        let source = format!(
+            "s='aaaaaaaaaaaaaaaa' {}do for i=1,13 do s=s..s end {}end {}local done=#a199+1 x() {}",
+            names("1"),
+            names("s"),
+            "do ".repeat(40),
+            "end ".repeat(40)
+        );
+        assert!(fold(&source).contains("local done=(131073)"));
+        // A member name that grew each time would reach 200 MB.
+        let source = format!(
+            "local m=math for i=1,20000 do m=m.{} end local done=1+1",
+            "q".repeat(10_000)
+        );
+        assert!(fold(&source).contains("local done=(2)"));
+    }
+
+    #[test]
+    fn table_writes_reach_every_alias() {
+        // The first write copies a shared table, later ones may not.
+        let source = r#"local t={"a","b"} local u=t
+            for i=1,3 do t[i]="x" table.insert(u,"y") end
+            local r=t[3]..u[4]..u[1] local s=#u+0
+            local function reader() return t[1] end t[1]="z"
+            local q=reader()..u[1]"#;
+        let out = fold(source);
+        assert!(out.contains(r#"local r="xyx""#), "{out}");
+        assert!(out.contains("local s=(5)"), "{out}");
+        assert!(out.contains(r#"local q="zz""#), "{out}");
+    }
 }

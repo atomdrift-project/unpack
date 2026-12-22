@@ -17,6 +17,8 @@ pub(crate) enum MarshalError {
     NestingTooDeep(usize),
     /// Back-references copied more string bytes than the stream holds.
     ReferenceBudget,
+    /// The stream holds more values than any table of contents.
+    TooManyValues,
 }
 
 impl std::fmt::Display for MarshalError {
@@ -27,6 +29,7 @@ impl std::fmt::Display for MarshalError {
             Self::UnexpectedShape => f.write_str("unexpected shape"),
             Self::NestingTooDeep(depth) => write!(f, "nesting deeper than {depth} levels"),
             Self::ReferenceBudget => f.write_str("back-references copy too many bytes"),
+            Self::TooManyValues => f.write_str("too many values"),
         }
     }
 }
@@ -61,6 +64,11 @@ const FLAG_REF: u8 = 0x80;
 /// stack, which no `catch_unwind` upstream can contain.
 const MAX_NESTING_DEPTH: usize = 500;
 
+/// Most values read from one stream. A value can be a single byte of input
+/// but takes 32 bytes of memory, so the stream's size alone does not bound
+/// them. Each member of a TOC takes six; this allows over 300,000 members.
+const MAX_VALUES: usize = 2_000_000;
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -68,6 +76,8 @@ struct Reader<'a> {
     /// String bytes back-references may still copy, so a stream of
     /// five-byte references to one long string cannot amplify the input.
     copy_budget: usize,
+    /// Values that may still be read.
+    values: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -77,6 +87,7 @@ impl<'a> Reader<'a> {
             pos: 0,
             refs: Vec::new(),
             copy_budget: buf.len(),
+            values: MAX_VALUES,
         }
     }
 
@@ -103,6 +114,10 @@ impl<'a> Reader<'a> {
         if depth > MAX_NESTING_DEPTH {
             return Err(MarshalError::NestingTooDeep(MAX_NESTING_DEPTH));
         }
+        self.values = self
+            .values
+            .checked_sub(1)
+            .ok_or(MarshalError::TooManyValues)?;
         let code = self.u8()?;
         let has_ref = (code & FLAG_REF) != 0;
         let kind = code & !FLAG_REF;
@@ -323,6 +338,19 @@ mod tests {
         assert!(matches!(
             parse_pyz_toc(&buf),
             Err(MarshalError::NestingTooDeep(d)) if d == MAX_NESTING_DEPTH
+        ));
+    }
+
+    /// One-byte values each take far more memory than input.
+    #[test]
+    fn rejects_more_values_than_a_table_holds() {
+        let count = u32::try_from(MAX_VALUES).unwrap();
+        let mut buf = vec![b'['];
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.resize(buf.len() + MAX_VALUES, b'N');
+        assert!(matches!(
+            parse_pyz_toc(&buf),
+            Err(MarshalError::TooManyValues)
         ));
     }
 

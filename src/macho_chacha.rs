@@ -310,7 +310,8 @@ fn decrypt_segments(
         if size == 0 || result.len().checked_add(size)? > 8 * 1024 * 1024 {
             return None;
         }
-        *budget = budget.checked_sub(size)?;
+        // Each segment also costs its table lookups, however small it is.
+        *budget = budget.checked_sub(size + 1024)?;
         let mut chunk = range(data, cp, size)?.to_vec();
         chunk.extend_from_slice(range(data, tp, 16)?);
         *info.last_mut()? = u8::try_from(index).ok()?;

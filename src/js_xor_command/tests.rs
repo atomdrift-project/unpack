@@ -280,3 +280,30 @@ fn repeated_regexp_exec_calls_stay_linear() {
         start.elapsed()
     );
 }
+#[test]
+fn comments_between_statements_do_not_hide_the_loop() {
+    // Stepping back over each comment used to rescan all of them.
+    let source = loop_source(57).replace(
+        "const plain",
+        &format!("{};const plain", "/**/".repeat(20_000)),
+    );
+    let found = run(&source);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, COMMAND);
+}
+#[test]
+fn reading_one_constant_repeatedly_is_bounded() {
+    let source = map_source(57);
+    let tree = crate::script::javascript(&source).unwrap();
+    let context = collect_context(&source, &tree).unwrap();
+    let blob = context
+        .nodes
+        .iter()
+        .copied()
+        .find(|n| n.kind() == "string" && context.text(*n).is_some_and(|t| t.len() > 50))
+        .unwrap();
+    assert!(context.string(blob).is_some());
+    assert_eq!(context.unread.get(), MAX_READ - blob.byte_range().len());
+    context.unread.set(1);
+    assert!(context.string(blob).is_none());
+}

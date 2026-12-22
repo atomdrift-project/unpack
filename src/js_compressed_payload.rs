@@ -27,6 +27,9 @@ const MIN_BASE64_LEN: usize = 80;
 const MAX_BASE64_LEN: usize = 2 * 1024 * 1024;
 /// Maximum inflated byte count per candidate (guards decompression bombs).
 const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// Inflated bytes parsed per file: a few KB of source can hold eight bombs,
+/// and parsing costs far more time and memory than inflating.
+const MAX_PARSED_BYTES: usize = 8 * 1024 * 1024;
 /// Minimum recovered JavaScript length in bytes.
 const MIN_JS_LEN: usize = 64;
 /// Maximum Base64 literals attempted per file.
@@ -88,20 +91,27 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<RecoveredPayload> {
     }
     let allow_raw_deflate = source.contains("inflateRaw");
     let candidates = collect_base64_literals(source, tree);
+    let mut stages: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(offset, b64)| {
+            let (inflated, comp_name) = decompress(&decode_base64(&b64)?, allow_raw_deflate)?;
+            Some((offset, String::from_utf8(inflated).ok()?, comp_name))
+        })
+        .collect();
+    // Smallest first, so that bombs spend the budget only after real stages.
+    stages.sort_by_key(|(_, text, _)| text.len());
+    stages.dedup_by(|a, b| a.1 == b.1);
+    let mut unparsed = MAX_PARSED_BYTES;
     let mut out = Vec::new();
-    for (offset, b64) in candidates {
+    for (offset, text, comp_name) in stages {
         if out.len() >= MAX_OUTPUTS {
             break;
         }
-        let Some(raw) = decode_base64(&b64) else {
-            continue;
+        let Some(left) = unparsed.checked_sub(text.len()) else {
+            tracing::debug!(offset, "compressed payloads past the parse limit");
+            break;
         };
-        let Some((inflated, comp_name)) = decompress(&raw, allow_raw_deflate) else {
-            continue;
-        };
-        let Ok(text) = String::from_utf8(inflated) else {
-            continue;
-        };
+        unparsed = left;
         let trimmed = text.trim();
         if trimmed.starts_with('{')
             && let Ok(serde_json::Value::Object(map)) =
@@ -454,5 +464,27 @@ mod tests {
              runInThisContext('1 + 1');\n"
         );
         assert!(run(&non_js_with_vm).is_empty());
+    }
+
+    /// Bombs are longer literals or inflate further than a real stage; either
+    /// way it is parsed before they spend the budget.
+    #[test]
+    fn bombs_do_not_hide_a_stage() {
+        let bomb = |seed: &str| {
+            STANDARD.encode(zlib_compress(
+                format!("//{seed}\n{}", " ".repeat(MAX_DECOMPRESSED_BYTES - 64)).as_bytes(),
+            ))
+        };
+        let mut host = String::from("eval(inflateSync(atob(x)));\n");
+        for seed in ["a", "b", "c", "d"] {
+            host += &format!("var {seed} = '{}';\n", bomb(seed));
+        }
+        host += &format!(
+            "var x = '{}';\n",
+            STANDARD.encode(zlib_compress(SAMPLE_STAGE.as_bytes()))
+        );
+        let found = run(&host);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, SAMPLE_STAGE);
     }
 }

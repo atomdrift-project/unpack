@@ -2,12 +2,16 @@
 //! This is a bounded AST reducer, not a JS interpreter. Unknown bindings,
 //! mutations, escapes, callbacks, loop bodies or shell overrides stop recovery.
 use crate::Language;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
 const MAX_NODES: usize = 200_000;
 const MAX_BYTES: usize = 1024 * 1024;
+/// Constant text read per file. Any number of calls can name one long
+/// constant, and each resolves and decodes it again.
+const MAX_READ: usize = 256 * 1024 * 1024;
 
 /// A command line a script decodes from hex and XOR and hands to a shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,14 +42,6 @@ fn unwrap(mut n: Node<'_>) -> Node<'_> {
 }
 fn inside(n: Node<'_>, parent: Node<'_>) -> bool {
     n.start_byte() >= parent.start_byte() && n.end_byte() <= parent.end_byte()
-}
-fn previous(mut node: Node<'_>) -> Option<Node<'_>> {
-    loop {
-        node = node.prev_named_sibling()?;
-        if !matches!(node.kind(), "comment" | "empty_statement") {
-            return Some(node);
-        }
-    }
 }
 /// Whether identifier `n`, a child of `p`, declares a name. Extra answers only
 /// cost recoveries; a missed declaration could resolve a use to the wrong one.
@@ -86,6 +82,12 @@ struct Context<'a, 'tree> {
     mutations: HashSet<&'a str>,
     /// Whether each namespace's uses are all `exec` calls, as checked once.
     namespaces: HashMap<&'a str, bool>,
+    /// Each statement's previous one, by node id. The library's sibling walk
+    /// starts over from the first sibling for every step back, so a run of
+    /// comments between two statements would cost its square.
+    previous: HashMap<usize, Node<'tree>>,
+    /// What is left of [`MAX_READ`].
+    unread: Cell<usize>,
 }
 impl<'a, 'tree> Context<'a, 'tree> {
     fn parent(&self, n: Node<'tree>) -> Option<Node<'tree>> {
@@ -93,6 +95,18 @@ impl<'a, 'tree> Context<'a, 'tree> {
     }
     fn text(&self, n: Node<'_>) -> Option<&'a str> {
         self.source.get(n.byte_range())
+    }
+    fn previous(&self, n: Node<'tree>) -> Option<Node<'tree>> {
+        self.previous.get(&n.id()).copied()
+    }
+    /// Charge reading all of `n`; `None` once the file's budget is spent.
+    fn read(&self, n: Node<'_>) -> Option<()> {
+        let Some(left) = self.unread.get().checked_sub(n.byte_range().len()) else {
+            tracing::debug!("constant text budget exhausted");
+            return None;
+        };
+        self.unread.set(left);
+        Some(())
     }
     fn refs(&self, name: &str) -> &[Node<'tree>] {
         self.refs.get(name).map_or(&[], Vec::as_slice)
@@ -152,6 +166,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
         if n.kind() != "string" {
             return None;
         }
+        self.read(n)?;
         let raw = self.text(n)?;
         let first = *raw.as_bytes().first()?;
         if !matches!(first, b'\'' | b'"') || raw.as_bytes().last().copied()? != first {
@@ -165,6 +180,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
         if n.kind() != "number" {
             return None;
         }
+        self.read(n)?;
         let raw = self.text(n)?.replace('_', "");
         if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
             return u64::from_str_radix(hex, 16).ok();
@@ -329,7 +345,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
         }
         let input_decl = self.declaration(input)?;
         let output_statement = self.parent(output_decl)?;
-        if previous(output_statement) != Some(self.parent(input_decl)?) {
+        if self.previous(output_statement) != Some(self.parent(input_decl)?) {
             return None;
         }
         let block = self.parent(output_statement)?;
@@ -337,8 +353,8 @@ impl<'a, 'tree> Context<'a, 'tree> {
         while self.parent(statement)? != block {
             statement = self.parent(statement)?;
         }
-        let loop_ = previous(statement)?;
-        if loop_.kind() != "for_statement" || previous(loop_) != Some(output_statement) {
+        let loop_ = self.previous(statement)?;
+        if loop_.kind() != "for_statement" || self.previous(loop_) != Some(output_statement) {
             return None;
         }
         let init = loop_.child_by_field_name("initializer")?;
@@ -436,11 +452,9 @@ impl<'a, 'tree> Context<'a, 'tree> {
             if self.mutated(self.text(n)?) {
                 return None;
             }
-            return self.decoded(
-                self.declaration(n)?.child_by_field_name("value")?,
-                call,
-                depth + 1,
-            );
+            let value = self.declaration(n)?.child_by_field_name("value")?;
+            self.read(value)?;
+            return self.decoded(value, call, depth + 1);
         }
         let (buffer, args) = self.method(n, "toString")?;
         if args.len() > 1
@@ -468,6 +482,7 @@ impl<'a, 'tree> Context<'a, 'tree> {
                 .is_some_and(|n| self.named(n, "require"))
             || !self.definitions("require").is_empty()
             || self.mutated("require")
+            || self.read(value).is_none()
         {
             return false;
         }
@@ -710,6 +725,8 @@ fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a
         definitions: HashMap::new(),
         mutations: HashSet::new(),
         namespaces: HashMap::new(),
+        previous: HashMap::new(),
+        unread: Cell::new(MAX_READ),
     };
     while let Some((n, parent, mutating)) = pending.pop() {
         if context.nodes.len() == MAX_NODES {
@@ -742,8 +759,19 @@ fn collect_context<'a>(source: &'a str, tree: &'a Tree) -> Option<Context<'a, 'a
         {
             return None;
         }
+        let block = matches!(
+            kind,
+            "program" | "statement_block" | "switch_case" | "switch_default"
+        );
+        let mut before = None;
         for child in n.named_children(&mut cursor) {
             if child.kind() != "comment" {
+                if block && let Some(before) = before {
+                    context.previous.insert(child.id(), before);
+                }
+                if child.kind() != "empty_statement" {
+                    before = Some(child);
+                }
                 pending.push((
                     child,
                     Some(n),

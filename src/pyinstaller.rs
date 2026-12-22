@@ -11,6 +11,7 @@
 //!
 //! Reference: <https://github.com/extremecoders-re/pyinstxtractor>
 
+use crate::primitives::output_cap;
 use std::io;
 
 use flate2::read::ZlibDecoder;
@@ -142,6 +143,8 @@ pub struct MemoryStats {
     pub entries: Vec<MemoryEntry>,
     /// Recovered build provenance.
     pub provenance: Provenance,
+    /// Why some entry could not be read, when `entries` is incomplete.
+    pub failure: Option<Error>,
 }
 
 /// Quick check: does this byte slice contain a PyInstaller cookie?
@@ -186,8 +189,9 @@ fn unmarked_cookie(data: &[u8]) -> Option<usize> {
 /// # Errors
 ///
 /// [`Error::NotPyInstaller`] without a cookie; [`Error::Malformed`] for a
-/// structurally invalid archive or one that inflates past its bounds, and
-/// [`Error::Io`] when an entry fails to inflate.
+/// structurally invalid archive. When no entry can be read, why the first one
+/// could not; when only some can, [`MemoryStats::failure`] says so, since one
+/// bogus entry must not hide the others.
 pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
     // A stray copy of the magic must not hide a cookie without one.
     let cookie = memchr::memmem::rfind(data, MAGIC)
@@ -216,7 +220,8 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
     let mut cursor = 0usize;
     // Running total of bytes output across all entries, so an archive of
     // many mid-size bombs cannot fan past MAX_INFLATED_TOTAL in aggregate.
-    let mut total_inflated = 0usize;
+    let mut total_inflated = MAX_INFLATED_TOTAL - output_cap(data.len(), MAX_INFLATED_TOTAL);
+    let mut input = InputBudget::new(data);
     while cursor < toc.len() {
         let Some(entry) = parse_toc_entry(toc, cursor) else {
             break;
@@ -252,13 +257,23 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             _ => {}
         }
 
-        let abs_pos = cookie
+        let body = cookie
             .overlay_pos
             .checked_add(entry.position)
-            .ok_or(Error::Malformed("entry position overflow"))?;
-        let raw = data
-            .get(abs_pos..abs_pos.saturating_add(entry.compressed_size))
-            .ok_or(Error::Malformed("entry data out of bounds"))?;
+            .and_then(|at| data.get(at..at.checked_add(entry.compressed_size)?))
+            .ok_or(Error::Malformed("entry data out of bounds"))
+            .and_then(|raw| {
+                input.charge(raw)?;
+                inflate(raw, entry.compressed_flag, &mut total_inflated)
+            });
+        let body = match body {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::debug!(entry = ?entry.name, %err, "skipping PyInstaller entry");
+                stats.failure.get_or_insert(err);
+                continue;
+            }
+        };
 
         let safe_name = sanitize_path(&entry.name);
 
@@ -266,7 +281,6 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             b's' => {
                 // Python source entry point — wrap as .pyc with placeholder magic
                 // for now; we may patch the magic at the end.
-                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 let pyc = build_pyc(pyc_magic.as_ref(), cookie.py_version, &body);
                 stats.entry_points.push(safe_name.clone());
                 stats.provenance.entry_points.push(safe_name.clone());
@@ -283,7 +297,6 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             b'x' => {
                 // Splash screen resource — usually a PNG.
                 stats.provenance.has_splash = true;
-                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 stats.entries.push(MemoryEntry {
                     name: safe_name,
                     kind: EntryKind::Splash,
@@ -291,7 +304,6 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
                 });
             }
             b'M' | b'm' => {
-                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 let (pyc, needs_patch) = if body.get(2..4) == Some(b"\r\n") {
                     // Pre-PyInstaller 5.3 format: header is intact.
                     if pyc_magic.is_none()
@@ -319,12 +331,10 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
             }
             b'z' | b'Z' => {
                 // Defer; the raw PYZ blob itself is internal — we yield only its inner files.
-                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 pyz_blobs.push(body);
             }
             _ => {
                 // Generic data / native library — stream-decompress to a Vec.
-                let body = inflate(raw, entry.compressed_flag, &mut total_inflated)?;
                 stats.entries.push(MemoryEntry {
                     name: safe_name,
                     kind: EntryKind::Binary,
@@ -361,6 +371,11 @@ pub fn extract_to_memory(data: &[u8]) -> Result<MemoryStats, Error> {
         }
     }
 
+    if stats.entries.is_empty()
+        && let Some(err) = stats.failure.take()
+    {
+        return Err(err);
+    }
     Ok(stats)
 }
 
@@ -539,6 +554,7 @@ fn walk_pyz_into(
         return;
     };
 
+    let toc_bytes = toc_bytes.get(..MAX_PYZ_TOC).unwrap_or(toc_bytes);
     let toc = match marshal::parse_pyz_toc(toc_bytes) {
         Ok(t) => t,
         Err(e) => {
@@ -547,6 +563,7 @@ fn walk_pyz_into(
         }
     };
 
+    let mut input = InputBudget::new(pyz);
     for entry in toc {
         let safe_key = sanitize_path(&entry.key.replace('.', "/"));
         let rel = if entry.is_pkg {
@@ -564,6 +581,10 @@ fn walk_pyz_into(
                 data: build_pyc(Some(&inner_pyc_magic), py_version, &[]),
             });
             continue;
+        }
+        if let Err(err) = input.charge(blob) {
+            tracing::debug!(%err, "PYZ members left unread");
+            return;
         }
         // Same aggregate bound as the top-level pass: many members, each
         // naming the same span, must not fan past the total cap.
@@ -629,39 +650,69 @@ const MAX_INFLATED_ENTRY: u64 = 1024 * 1024 * 1024;
 /// in-memory file limit, so only inflated content can push past it.
 const MAX_INFLATED_TOTAL: usize = 2 * 1024 * 1024 * 1024;
 
+/// Largest PYZ table of contents read, in bytes.
+const MAX_PYZ_TOC: usize = 64 * 1024 * 1024;
+
+/// Bytes the entries of one archive may still read. The entries of a real
+/// archive do not overlap; in a hostile one, thousands can name one span that
+/// takes milliseconds to inflate and yields nothing the output cap counts.
+struct InputBudget(usize);
+
+impl InputBudget {
+    fn new(archive: &[u8]) -> Self {
+        Self(archive.len().saturating_mul(2))
+    }
+
+    fn charge(&mut self, entry: &[u8]) -> Result<(), Error> {
+        self.0 = self
+            .0
+            .checked_sub(entry.len())
+            .ok_or(Error::Malformed("entries overlap"))?;
+        Ok(())
+    }
+}
+
 /// One entry's bytes, capped by both the per-entry limit and what the
 /// archive's total cap has left, and charged to `total`. Capping before
-/// inflating keeps peak memory within the total, not one entry past it.
+/// inflating keeps peak memory within the total, not one entry past it. What
+/// a corrupt stream yields before it fails is charged too.
 fn inflate(src: &[u8], compressed_flag: u8, total: &mut usize) -> Result<Vec<u8>, Error> {
     let room = MAX_INFLATED_TOTAL.saturating_sub(*total);
     let cap = u64::try_from(room).map_or(MAX_INFLATED_ENTRY, |room| room.min(MAX_INFLATED_ENTRY));
-    let body = decompress_to_vec_with_cap(src, compressed_flag, cap)?;
+    let mut body = Vec::new();
+    let result = decompress_with_cap(src, compressed_flag, cap, &mut body);
     *total = total.saturating_add(body.len());
-    Ok(body)
+    result.map(|()| body)
 }
 
-fn decompress_to_vec_with_cap(src: &[u8], compressed_flag: u8, cap: u64) -> Result<Vec<u8>, Error> {
+/// Append `src`, inflated when `compressed_flag` says so, to the empty `out`.
+fn decompress_with_cap(
+    src: &[u8],
+    compressed_flag: u8,
+    cap: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     if compressed_flag != 1 {
         // Stored entries may overlap, so each copy counts against the cap.
         if src.len() as u64 > cap {
             return Err(Error::Malformed("inflated entry exceeds size cap"));
         }
-        return Ok(src.to_vec());
+        out.extend_from_slice(src);
+        return Ok(());
     }
     let mut decoder = ZlibDecoder::new(src);
-    // Grow with the output. A reservation sized from the input stays
+    // `out` grows with the output. A reservation sized from the input stays
     // allocated when a large span inflates to a few bytes, and every TOC
     // entry may name the same span: thousands of tiny entries would each
     // hold megabytes that the size caps, which count bytes output, never see.
-    let mut out = Vec::new();
     // Take one byte past the cap so a stream that lands exactly on it is
     // still accepted while anything larger is refused.
     let mut limited = std::io::Read::take(&mut decoder, cap + 1);
-    io::copy(&mut limited, &mut out)?;
+    io::copy(&mut limited, out)?;
     if out.len() as u64 > cap {
         return Err(Error::Malformed("inflated entry exceeds size cap"));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The magic that starts every `.pyc` of a CPython release, from CPython's
@@ -715,6 +766,68 @@ fn build_pyc(pyc_magic: Option<&[u8; 4]>, py_version: (u8, u8), body: &[u8]) -> 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn decompress_to_vec_with_cap(src: &[u8], flag: u8, cap: u64) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        decompress_with_cap(src, flag, cap, &mut out).map(|()| out)
+    }
+
+    /// A 2.1+ archive of `(offset, size, compressed, type)` entries over `body`.
+    fn archive(body: &[u8], entries: &[(usize, usize, u8, u8)]) -> Vec<u8> {
+        let word = |n: usize| u32::try_from(n).unwrap().to_be_bytes();
+        let mut data = body.to_vec();
+        for &(at, size, compressed, kind) in entries {
+            for n in [20, at, size, size] {
+                data.extend_from_slice(&word(n));
+            }
+            data.extend_from_slice(&[compressed, kind, b'n', 0]);
+        }
+        let toc_len = data.len() - body.len();
+        let package = data.len() + COOKIE_V21;
+        data.extend_from_slice(MAGIC);
+        for n in [package, body.len(), toc_len, 312] {
+            data.extend_from_slice(&word(n));
+        }
+        data.extend_from_slice(b"python312.dll");
+        data.resize(package, 0);
+        data
+    }
+
+    #[test]
+    fn a_bogus_entry_does_not_hide_the_others() {
+        let good = (0, 4, 0, b'b');
+        for bad in [(0x7fff_ffff, 1, 0, b'Q'), (0, 4, 1, b'b')] {
+            let stats = extract_to_memory(&archive(b"data", &[bad, good])).unwrap();
+            assert_eq!(stats.entries.len(), 1);
+            assert_eq!(stats.entries[0].data, b"data");
+            assert!(stats.failure.is_some());
+            assert!(extract_to_memory(&archive(b"data", &[bad])).is_err());
+        }
+    }
+
+    /// Entries that all name one span multiply the work of reading it, even
+    /// when it inflates to nothing.
+    #[test]
+    fn overlapping_entries_are_bounded_by_the_archive() {
+        let body = vec![b'x'; 1 << 16];
+        let stats = extract_to_memory(&archive(&body, &vec![(0, 1 << 16, 0, b'b'); 500])).unwrap();
+        assert!((1..=4).contains(&stats.entries.len()));
+        assert!(stats.failure.is_some());
+    }
+
+    #[test]
+    fn a_stream_that_fails_is_charged_for_its_output() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&vec![0u8; 1 << 20]).unwrap();
+        let mut stream = enc.finish().unwrap();
+        *stream.last_mut().unwrap() ^= 1;
+        let mut total = 0;
+        assert!(matches!(inflate(&stream, 1, &mut total), Err(Error::Io(_))));
+        assert!(total >= 1 << 19, "charged {total}");
+    }
 
     #[test]
     fn detects_magic() {

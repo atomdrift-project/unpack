@@ -36,6 +36,9 @@ const MAX_ALPHABETS: usize = 256;
 const MAX_WORK: usize = 64 * 1024 * 1024;
 /// Characters an LZString blob may expand to.
 const MAX_LZ_OUTPUT: usize = 16 * 1024 * 1024;
+/// Strings taken from one LZString blob. A blob of a few kilobytes expands to
+/// millions of separators, and each piece costs far more than its bytes.
+const MAX_BLOB_PIECES: usize = 1 << 20;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// Readable recovered strings needed before anything is reported.
 const MIN_READABLE: usize = 8;
@@ -62,6 +65,11 @@ pub struct Recovered {
 /// The strings js-confuser concealed in `source`, or `None` when its runtime
 /// is absent or decoding yields too little readable text.
 pub fn recover(source: &[u8]) -> Option<Recovered> {
+    recover_within(source, &mut reduce::Budget::default())
+}
+
+/// [`recover`], drawing the interpreter's work from `budget`.
+fn recover_within(source: &[u8], budget: &mut reduce::Budget) -> Option<Recovered> {
     if !(MIN_SOURCE..=MAX_SOURCE).contains(&source.len()) {
         return None;
     }
@@ -81,14 +89,20 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
         || literals(source),
         |lx| (0..lx.tokens.len()).filter_map(|i| lx.string(i)).collect(),
     );
-    let reduction = lexed.and_then(reduce::reduce);
+    let reduction = lexed.and_then(|lexed| reduce::reduce_within(lexed, budget));
     literals.truncate(MAX_LITERALS);
     let mut pieces: Vec<(String, bool)> = Vec::with_capacity(literals.len());
     let mut lz_budget = MAX_LZ_OUTPUT;
     for literal in literals {
         if lz && looks_utf16_compressed(&literal) {
             if let Some(text) = decompress_utf16(&literal, &mut lz_budget) {
-                pieces.extend(text.split('|').map(|piece| (piece.to_string(), true)));
+                // A piece of one character is never reported.
+                pieces.extend(
+                    text.split('|')
+                        .filter(|piece| piece.len() > 1)
+                        .take(MAX_BLOB_PIECES)
+                        .map(|piece| (piece.to_string(), true)),
+                );
                 continue;
             }
         }
@@ -153,10 +167,14 @@ pub fn recover(source: &[u8]) -> Option<Recovered> {
 }
 
 /// A string literal of 91 distinct printable characters: a basE91 alphabet
-/// whose decoder hides its `8191` mask behind arithmetic. Each quote is
-/// matched once, so the scan is linear.
+/// whose decoder hides its `8191` mask behind arithmetic. The scan is linear:
+/// when a quote has no close before some position, no later quote of its kind
+/// up to there has one either, since the failed scan passed over each as an
+/// escaped character and read on just as a scan from that quote would.
 fn has_alphabet_literal(source: &[u8]) -> bool {
     const MAX_RAW: usize = BASE91_LEN * 6 + 2;
+    // Where the last failed scan for `"`, `'` and a backtick stopped.
+    let mut unclosed = [0usize; 3];
     let mut i = 0;
     while let Some(n) = source
         .get(i..)
@@ -164,15 +182,28 @@ fn has_alphabet_literal(source: &[u8]) -> bool {
     {
         let start = i + n;
         let quote = source.get(start).copied().unwrap_or(b'"');
+        let [double, single, template] = &mut unclosed;
+        let unclosed_until = match quote {
+            b'"' => double,
+            b'\'' => single,
+            _ => template,
+        };
+        i = start + 1;
+        if start < *unclosed_until {
+            continue;
+        }
         let end = if quote == b'`' {
             // Skip a template whole, so its quotes do not pair with others.
-            template_close(source, start + 1)
+            template_close(source, start + 1).ok_or(source.len())
         } else {
             lex::string_end(source, start, quote)
         };
-        let Some(end) = end else {
-            i = start + 1;
-            continue;
+        let end = match end {
+            Ok(end) => end,
+            Err(stop) => {
+                *unclosed_until = stop;
+                continue;
+            }
         };
         let raw = end - start - 2;
         if quote != b'`'
@@ -260,6 +291,8 @@ const MAX_LAYER_BYTES: usize = 96 * 1024 * 1024;
 /// [`crate::js_string_table::decode`] of `source`, if it made one: it is
 /// not reported again, only built on.
 pub fn layers(source: &str, string_table: Option<&str>) -> Vec<Layer> {
+    // Every layer draws on one interpreter budget: a source can carry many
+    // layers, each able to spend all of its own.
     let mut stack = Stack::default();
     stack.seen.insert(fingerprint(source));
     // The root: its table reduction, when the caller made one, replaces it
@@ -305,13 +338,14 @@ struct Stack {
     queue: VecDeque<Pending>,
     seen: HashSet<u64>,
     bytes: usize,
+    budget: reduce::Budget,
 }
 
 impl Stack {
     /// Recover the js-confuser constants of `text` and the programs among
     /// its decoded strings.
     fn confuser(&mut self, text: &str, chain: &[&'static str]) {
-        if let Some(found) = recover(text.as_bytes()) {
+        if let Some(found) = recover_within(text.as_bytes(), &mut self.budget) {
             self.emit(chain, "js-confuser-strings", 0, found.source, true);
             for program in found.programs {
                 self.emit(chain, "js-confuser-program", 0, program, false);

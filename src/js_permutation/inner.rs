@@ -1,7 +1,7 @@
 //! Reduce a proved literal-table rotation and its read-only lookup aliases.
 //! This only emits source; it never invokes JavaScript, network or process APIs.
 use super::{
-    HashMap, MAX_FUEL, MAX_NODES, MAX_OUTPUT, Node, children, literal, matches, nodes, number, raw,
+    HashMap, MAX_NODES, MAX_OUTPUT, Node, children, literal, matches, nodes, number, raw,
     signature_with_globals, unwrap,
 };
 use std::collections::HashSet;
@@ -57,6 +57,12 @@ struct Index<'a> {
     parent: HashMap<usize, Node<'a>>,
     scope: HashMap<usize, usize>,
 }
+fn is_function(n: Node<'_>) -> bool {
+    matches!(
+        n.kind(),
+        "function_declaration" | "function_expression" | "arrow_function" | "generator_function"
+    )
+}
 impl<'a> Index<'a> {
     fn new(all: &[Node<'a>]) -> Self {
         let mut index = Self {
@@ -64,13 +70,7 @@ impl<'a> Index<'a> {
             scope: HashMap::new(),
         };
         for &n in all {
-            let scope = if matches!(
-                n.kind(),
-                "function_declaration"
-                    | "function_expression"
-                    | "arrow_function"
-                    | "generator_function"
-            ) {
+            let scope = if is_function(n) {
                 n.id()
             } else {
                 index.scope(n)
@@ -174,10 +174,29 @@ fn inline_helpers(source: &str) -> Option<String> {
             helpers.insert(id, (parameters.len(), recipe));
         }
     }
-    let mut replacements = Vec::new();
-    for n in all {
+    // What each parenthesis finally encloses. Children come after their
+    // parents, so going backwards finds the inner answer first; unwrapping
+    // every level of a nest on its own would take quadratic time.
+    let mut enclosed = HashMap::new();
+    for n in all.iter().rev() {
         if n.kind() == "parenthesized_expression" {
-            let value = unwrap(n)?;
+            let inner = *children(*n).first()?;
+            let value = enclosed.get(&inner.id()).copied().unwrap_or(inner);
+            enclosed.insert(n.id(), value);
+        }
+    }
+    let mut replacements = Vec::<(std::ops::Range<usize>, String)>::new();
+    for n in all {
+        // `edits` keeps only the outermost of nested replacements, so do not
+        // render the rest: each would hold a copy of its whole argument.
+        if replacements
+            .last()
+            .is_some_and(|(range, _)| n.start_byte() < range.end)
+        {
+            continue;
+        }
+        if n.kind() == "parenthesized_expression" {
+            let value = *enclosed.get(&n.id())?;
             if value.kind() == "identifier"
                 || value.kind() == "string"
                     && index
@@ -188,7 +207,8 @@ fn inline_helpers(source: &str) -> Option<String> {
                 continue;
             }
         }
-        if let Some((callee, args)) = call(n).filter(|_| n.kind() == "call_expression")
+        if n.kind() == "call_expression"
+            && let Some((callee, args)) = call(n)
             && let Some((arity, (op, getter))) =
                 name(callee, source).and_then(|id| helpers.get(&id))
         {
@@ -272,7 +292,12 @@ struct Proof<'a> {
     decoder: String,
     rotate: Node<'a>,
 }
-fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>> {
+fn prove_within<'a>(
+    source: &str,
+    root: Node<'a>,
+    all: &[Node<'a>],
+    fuel: &mut usize,
+) -> Option<Proof<'a>> {
     let index = Index::new(all);
     let mut functions = HashMap::new();
     for n in children(root)
@@ -603,7 +628,6 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
             }
         }
         let mut rotations = Vec::new();
-        let mut fuel = MAX_FUEL;
         let target = activation as f64;
         for shift in 0..table.len() {
             let checksum_alias = raw(field(*declarations.first()?, "name")?, source)?;
@@ -615,10 +639,11 @@ fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>
             };
             // The checksum is a JavaScript number, compared exactly.
             #[expect(clippy::float_cmp, reason = "JavaScript `===` on doubles")]
-            if eval(checksum, source, &rotated, &mut fuel, 0).is_some_and(|v| v == target) {
+            if eval(checksum, source, &rotated, fuel, 0).is_some_and(|v| v == target) {
                 rotations.push(shift);
             }
-            if fuel == 0 {
+            if *fuel == 0 {
+                tracing::debug!("string table rotation abandoned at its work limit");
                 return None;
             }
         }
@@ -659,6 +684,14 @@ impl Rotated<'_> {
     }
 }
 
+/// Take `cost` from `fuel`, or empty it, so that a rotation left unchecked
+/// is never mistaken for one that failed its checksum.
+fn spend(fuel: &mut usize, cost: usize) -> Option<()> {
+    let left = fuel.checked_sub(cost);
+    *fuel = left.unwrap_or(0);
+    left.map(|_| ())
+}
+
 fn eval(
     n: Node<'_>,
     source: &str,
@@ -669,8 +702,12 @@ fn eval(
     if depth > 128 {
         return None;
     }
-    *fuel = fuel.checked_sub(1)?;
-    let n = unwrap(n)?;
+    spend(fuel, 1)?;
+    let mut n = n;
+    while n.kind() == "parenthesized_expression" {
+        spend(fuel, 1)?;
+        n = *children(n).first()?;
+    }
     match n.kind() {
         "number" => Some(number(n, source)? as f64),
         "unary_expression" if raw(field(n, "operator")?, source) == Some("-") => Some(-eval(
@@ -710,6 +747,7 @@ fn eval(
             }
             let text = rotated.get(number(index, source)?)?;
             let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+            spend(fuel, digits.len())?;
             (!digits.is_empty())
                 .then(|| digits.parse::<f64>().ok())
                 .flatten()
@@ -718,7 +756,9 @@ fn eval(
     }
 }
 
-pub(super) fn reduce(source: &str) -> Option<String> {
+/// `source` with its proved lookups replaced. `fuel` is shared by every layer
+/// of one input, so many layers cost no more than one.
+pub(super) fn reduce_within(source: &str, fuel: &mut usize) -> Option<String> {
     if source.len() > MAX_SOURCE || !source.contains("parseInt") || !source.contains("shift") {
         return None;
     }
@@ -733,7 +773,7 @@ pub(super) fn reduce(source: &str) -> Option<String> {
     }
     let tree = parse(&normalized)?;
     let all = nodes(tree.root_node())?;
-    let proof = prove(&normalized, tree.root_node(), &all)?;
+    let proof = prove_within(&normalized, tree.root_node(), &all, fuel)?;
     // The alias reducer below never treats a lexical name as a global binding.
     let mut result = reduce_aliases(&normalized, tree.root_node(), &all, &proof)?;
     for _ in 0..4 {
@@ -748,37 +788,76 @@ pub(super) fn reduce(source: &str) -> Option<String> {
 type Key = (usize, Option<String>);
 struct Bindings<'a> {
     index: Index<'a>,
-    parent: HashMap<usize, usize>,
-    declared: HashMap<(usize, String), Vec<usize>>,
+    /// The declaration each identifier refers to, by node id. An identifier
+    /// with no declaration in scope, or several in one scope, has none.
+    resolved: HashMap<usize, usize>,
 }
-impl Bindings<'_> {
-    fn resolve(&self, id: &str, mut at: usize) -> Option<usize> {
-        loop {
-            if let Some(ids) = self.declared.get(&(at, id.to_owned())) {
-                return match ids.as_slice() {
-                    &[only] => Some(only),
-                    _ => None,
-                };
+/// Resolve every identifier in one walk of `all`, which is in source order.
+/// Climbing from each identifier through its scopes instead would cost their
+/// depth every time.
+fn resolve_names<'a>(
+    source: &'a str,
+    root: Node<'a>,
+    all: &[Node<'a>],
+    index: &Index<'a>,
+    declared: &HashMap<(usize, &'a str), Vec<usize>>,
+) -> Option<HashMap<usize, usize>> {
+    let mut names = HashMap::<usize, Vec<(&str, Option<usize>)>>::new();
+    for (&(scope, name), ids) in declared {
+        let only = match ids.as_slice() {
+            &[only] => Some(only),
+            _ => None,
+        };
+        names.entry(scope).or_default().push((name, only));
+    }
+    let mut outer = HashMap::new();
+    let mut resolved = HashMap::new();
+    // The scopes around the current node, and each name's declarations in
+    // them, innermost last.
+    let mut open = Vec::new();
+    let mut visible = HashMap::<&str, Vec<Option<usize>>>::new();
+    for &n in all {
+        let scope = index.scope(n);
+        while open.last() != Some(&scope) {
+            if scope == root.id() && open.is_empty() || outer.get(&scope) == open.last() {
+                open.push(scope);
+                for &(name, only) in names.get(&scope).into_iter().flatten() {
+                    visible.entry(name).or_default().push(only);
+                }
+            } else {
+                let closed = open.pop()?;
+                for (name, _) in names.get(&closed).into_iter().flatten() {
+                    visible.get_mut(name)?.pop();
+                }
             }
-            at = *self.parent.get(&at)?;
+        }
+        if is_function(n) {
+            outer.insert(n.id(), scope);
+        } else if n.kind() == "identifier"
+            && let Some(&Some(id)) = visible.get(raw(n, source)?).and_then(|ids| ids.last())
+        {
+            resolved.insert(n.id(), id);
         }
     }
+    Some(resolved)
+}
+impl Bindings<'_> {
     fn key(&self, n: Node<'_>, source: &str) -> Option<Key> {
         let n = unwrap(n)?;
-        if let Some(id) = name(n, source) {
-            return Some((self.resolve(&id, self.index.scope(n))?, None));
+        if n.kind() == "identifier" {
+            return Some((*self.resolved.get(&n.id())?, None));
         }
         if !matches!(n.kind(), "member_expression" | "subscript_expression") {
             return None;
         }
         let object = unwrap(field(n, "object")?)?;
-        let id = name(object, source)?;
+        let id = *self.resolved.get(&object.id())?;
         let property = if n.kind() == "member_expression" {
             raw(field(n, "property")?, source)?.to_owned()
         } else {
             literal(field(n, "index")?, source)?
         };
-        Some((self.resolve(&id, self.index.scope(n))?, Some(property)))
+        Some((id, Some(property)))
     }
 }
 fn reduce_aliases(
@@ -787,43 +866,31 @@ fn reduce_aliases(
     all: &[Node<'_>],
     proof: &Proof<'_>,
 ) -> Option<String> {
-    let mut bindings = Bindings {
-        index: Index::new(all),
-        parent: HashMap::new(),
-        declared: HashMap::new(),
-    };
+    let index = Index::new(all);
     let decoder_key = (usize::MAX, None);
-    bindings
-        .declared
-        .insert((root.id(), proof.decoder.clone()), vec![decoder_key.0]);
+    let mut declared = HashMap::from([((root.id(), proof.decoder.as_str()), vec![decoder_key.0])]);
     for n in all {
-        if matches!(
-            n.kind(),
-            "function_declaration" | "function_expression" | "arrow_function"
-        ) {
-            bindings.parent.insert(n.id(), bindings.index.scope(*n));
-        }
         let declaration = if n.kind() == "variable_declarator" {
             field(*n, "name")
-        } else if n.kind() == "identifier"
-            && bindings
-                .index
-                .parent(*n)
-                .is_some_and(|p| p.kind() == "formal_parameters")
+        } else if index
+            .parent(*n)
+            .is_some_and(|p| p.kind() == "formal_parameters")
         {
             Some(*n)
         } else {
             None
         };
-        if let Some(id) = declaration.and_then(|n| name(n, source).map(|id| (id, n.start_byte()))) {
-            let scope = bindings.index.scope(*n);
-            bindings
-                .declared
-                .entry((scope, id.0))
+        if let Some(binding) = declaration.filter(|n| n.kind() == "identifier") {
+            declared
+                .entry((index.scope(*n), raw(binding, source)?))
                 .or_default()
-                .push(id.1);
+                .push(binding.start_byte());
         }
     }
+    let bindings = Bindings {
+        resolved: resolve_names(source, root, all, &index, &declared)?,
+        index,
+    };
     let mut writes: HashMap<Key, Vec<Option<Node<'_>>>> = HashMap::new();
     let mut bad_owners = HashSet::new();
     let mut candidates = Vec::new();
@@ -926,6 +993,17 @@ fn reduce_aliases(
         replacements.push((n.byte_range(), serde_json::to_string(value).ok()?));
     }
     edits(source, replacements)
+}
+
+/// [`reduce_within`] with the work limit of a whole input.
+#[cfg(test)]
+fn reduce(source: &str) -> Option<String> {
+    reduce_within(source, &mut { super::MAX_FUEL })
+}
+/// [`prove_within`] with the work limit of a whole input.
+#[cfg(test)]
+fn prove<'a>(source: &str, root: Node<'a>, all: &[Node<'a>]) -> Option<Proof<'a>> {
+    prove_within(source, root, all, &mut { super::MAX_FUEL })
 }
 
 #[cfg(test)]
@@ -1033,5 +1111,94 @@ mod tests {
                 .contains("[\"spawn\"](")
         );
         Ok(())
+    }
+    #[test]
+    fn nested_calls_and_parentheses_inline_from_the_outside() {
+        let helper = "function not(a){return !a}";
+        let nest = |open: &str, depth: usize| {
+            format!("{helper} x={}y{};", open.repeat(depth), ")".repeat(depth))
+        };
+        // Only the outermost call is rewritten in one pass; rendering every
+        // level would build a gigabyte of text here.
+        let depth = 20_000;
+        let inlined = super::inline_helpers(&nest("not(", depth)).expect("inlined");
+        let inner = format!("{}y{}", "not(".repeat(depth - 1), ")".repeat(depth - 1));
+        assert_eq!(inlined, format!("{helper} x=(!({inner}));"));
+        // A nest of parentheses is read once, not once per level.
+        assert_eq!(
+            super::inline_helpers(&nest("(", depth)).expect("unwrapped"),
+            format!("{helper} x=y;")
+        );
+    }
+    #[test]
+    fn table_proof_spends_the_callers_fuel() {
+        let source = "((((1))))+2";
+        let tree = super::parse(source).expect("syntax tree");
+        let sum = super::nodes(tree.root_node())
+            .and_then(|all| all.into_iter().find(|n| n.kind() == "binary_expression"))
+            .expect("sum");
+        let rotated = super::Rotated {
+            table: &[],
+            rotation: 0,
+            offset: 0,
+            alias: "",
+        };
+        let mut fuel = 100;
+        assert_eq!(super::eval(sum, source, &rotated, &mut fuel, 0), Some(3.0));
+        // Three evaluations and four parentheses.
+        assert_eq!(fuel, 93);
+        fuel = 5;
+        assert_eq!(super::eval(sum, source, &rotated, &mut fuel, 0), None);
+        assert_eq!(fuel, 0);
+    }
+    #[test]
+    fn names_resolve_to_their_innermost_declaration() {
+        // Shadowed, hoisted, undeclared and twice-declared names, and a use
+        // after a nested scope has closed.
+        let source = "var a=1;function f(b){a;b;var a=2;(()=>{a;c})()}a;b;function*g(){a}";
+        let tree = super::parse(source).expect("syntax tree");
+        let all = super::nodes(tree.root_node()).expect("nodes");
+        let index = super::Index::new(&all);
+        let at = |n: &super::Node<'_>| n.start_byte();
+        let mut declared = super::HashMap::new();
+        for n in &all {
+            let binds = index.parent(*n).is_some_and(|p| {
+                p.kind() == "formal_parameters"
+                    || p.kind() == "variable_declarator" && super::field(p, "name") == Some(*n)
+            });
+            if binds {
+                let name = super::raw(*n, source).expect("name");
+                declared
+                    .entry((index.scope(*n), name))
+                    .or_insert_with(Vec::new)
+                    .push(at(n));
+            }
+        }
+        let resolved = super::resolve_names(source, tree.root_node(), &all, &index, &declared)
+            .expect("one scope chain");
+        let uses: Vec<_> = all
+            .iter()
+            .filter(|n| n.kind() == "identifier")
+            .map(|n| (&source[n.byte_range()], resolved.get(&n.id()).copied()))
+            .collect();
+        let (global, inner) = (Some(4), source.find("a=2"));
+        let parameter = source.find("b)");
+        assert_eq!(
+            uses,
+            [
+                ("a", global),
+                ("f", None),
+                ("b", parameter),
+                ("a", inner),
+                ("b", parameter),
+                ("a", inner),
+                ("a", inner),
+                ("c", None),
+                ("a", global),
+                ("b", None),
+                ("g", None),
+                ("a", global),
+            ]
+        );
     }
 }

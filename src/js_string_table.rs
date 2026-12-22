@@ -173,8 +173,6 @@ struct Object {
 struct Proxy<'a> {
     binding: usize,
     visible: Span,
-    name: String,
-    scope: Span,
     parameters: Vec<String>,
     result: Node<'a>,
 }
@@ -184,7 +182,6 @@ struct Decoder {
     visible: Span,
     function: Span,
     producer_call: Span,
-    name: String,
     table: usize,
     offset: f64,
     rc4: bool,
@@ -201,10 +198,12 @@ struct Context<'a> {
     objects: Vec<Object>,
     proxies: Vec<Proxy<'a>>,
     decoders: Vec<Decoder>,
-    /// Positions in `objects`, `proxies` and `decoders`, by name.
-    object_names: HashMap<String, Vec<usize>>,
-    proxy_names: HashMap<String, Vec<usize>>,
-    decoder_names: HashMap<String, Vec<usize>>,
+    /// Positions in `objects`, `proxies` and `decoders`, by the declaration
+    /// each is bound by. A source can reuse one name thousands of times, so a
+    /// lookup by name would try them all.
+    objects_at: IdMap<usize, usize>,
+    proxies_at: IdMap<usize, usize>,
+    decoders_at: IdMap<usize, usize>,
     active: usize,
     rotation: usize,
     fuel: Cell<usize>,
@@ -432,9 +431,7 @@ fn add_literal_objects<'a>(ctx: &mut Context<'a>, all: &[Node<'a>]) {
         let Some(name_text) = text(name, ctx.source) else {
             continue;
         };
-        if named(&ctx.object_names, name_text, &ctx.objects)
-            .any(|o| o.declaration == name.start_byte())
-        {
+        if ctx.objects_at.contains_key(&name.start_byte()) {
             continue;
         }
         let mut object = Object {
@@ -470,10 +467,7 @@ fn add_literal_objects<'a>(ctx: &mut Context<'a>, all: &[Node<'a>]) {
         if (!object.fields.is_empty() || !object.forwards.is_empty())
             && immutable_object(&object, &ctx.scopes, ctx.source)
         {
-            ctx.object_names
-                .entry(object.name.clone())
-                .or_default()
-                .push(ctx.objects.len());
+            ctx.objects_at.insert(object.declaration, ctx.objects.len());
             ctx.objects.push(object);
         }
         if ctx.objects.len() > 4096 {
@@ -634,48 +628,33 @@ fn rotate_call(n: Node<'_>, array: &str, source: &str) -> bool {
             .field("arguments")
             .is_some_and(|n| children(n).is_empty())
 }
-fn rotation_shape(
-    ctx: &Context<'_>,
-    function: Node<'_>,
-    condition: Node<'_>,
-    checksum: Node<'_>,
-) -> bool {
+/// Whether `function` is the checksum rotation loop, and if so the spans of
+/// its exit condition and of the checksum that computes. Read once per
+/// function, not once per comparison it contains.
+fn rotation_shape(ctx: &Context<'_>, function: Node<'_>) -> Option<(Span, Span)> {
     let source = ctx.source;
-    let Some(parameters) = function.field("parameters").map(children) else {
-        return false;
-    };
-    let Some(body) = function.field("body").map(children) else {
-        return false;
-    };
+    let parameters = function.field("parameters").map(children)?;
+    let body = function.field("body").map(children)?;
     let mut array = None;
     let mut loop_node = None;
     for statement in body {
         match kind(statement) {
             "function_declaration" => {
-                if !ctx.proxies.iter().any(|p| {
-                    p.scope == (function.start_byte(), function.end_byte())
-                        && Some(p.name.as_str())
-                            == statement.field("name").and_then(|n| text(n, source))
-                }) {
-                    return false;
+                if !statement
+                    .field("name")
+                    .is_some_and(|n| ctx.proxies_at.contains_key(&n.start_byte()))
+                {
+                    return None;
                 }
             }
             "lexical_declaration" | "variable_declaration" => {
                 for var in children(statement) {
-                    let Some((name, value)) = declaration(var) else {
-                        return false;
-                    };
-                    if kind(value) == "object"
-                        && ctx
-                            .objects
-                            .iter()
-                            .any(|o| o.declaration == name.start_byte())
-                    {
+                    let (name, value) = declaration(var)?;
+                    if kind(value) == "object" && ctx.objects_at.contains_key(&name.start_byte()) {
                         continue;
                     }
-                    if ctx.decoders.iter().any(|d| {
-                        d.binding == name.start_byte()
-                            && d.alias_value == Some((value.start_byte(), value.end_byte()))
+                    if ctx.decoder(name.start_byte()).is_some_and(|d| {
+                        d.alias_value == Some((value.start_byte(), value.end_byte()))
                     }) {
                         continue;
                     }
@@ -689,24 +668,22 @@ fn rotation_shape(
                     {
                         array = text(name, source);
                     } else {
-                        return false;
+                        return None;
                     }
                 }
             }
             "while_statement" => {
                 if loop_node.replace(statement).is_some() {
-                    return false;
+                    return None;
                 }
             }
-            _ => return false,
+            _ => return None,
         }
     }
     let (Some(array), Some(loop_node)) = (array, loop_node) else {
-        return false;
+        return None;
     };
-    let Some(test) = loop_node.field("condition").and_then(|n| text(n, source)) else {
-        return false;
-    };
+    let test = loop_node.field("condition").and_then(|n| text(n, source))?;
     if !matches!(
         test.chars()
             .filter(|c| !c.is_whitespace())
@@ -714,34 +691,25 @@ fn rotation_shape(
             .as_str(),
         "(!![])" | "!![]"
     ) {
-        return false;
+        return None;
     }
-    let Some(loop_body) = loop_node.field("body").map(children) else {
-        return false;
-    };
+    let loop_body = loop_node.field("body").map(children)?;
     let &[trial] = loop_body.as_slice() else {
-        return false;
+        return None;
     };
     if kind(trial) != "try_statement" {
-        return false;
+        return None;
     }
-    let Some(try_body) = trial.field("body").map(children) else {
-        return false;
-    };
+    let try_body = trial.field("body").map(children)?;
     let &[computation, branch] = try_body.as_slice() else {
-        return false;
+        return None;
     };
-    if !matches!(children(computation).as_slice(), &[declarator]
-        if declarator
-            .field("value")
-            .is_some_and(|n| n.byte_range() == checksum.byte_range()))
-    {
-        return false;
-    }
+    let &[declarator] = children(computation).as_slice() else {
+        return None;
+    };
+    let checksum = declarator.field("value")?;
+    let condition = unwrap(branch.field("condition")?);
     if kind(branch) != "if_statement"
-        || branch
-            .field("condition")
-            .is_none_or(|n| unwrap(n).byte_range() != condition.byte_range())
         || branch
             .field("consequence")
             .is_none_or(|n| kind(unwrap(n)) != "break_statement")
@@ -749,18 +717,15 @@ fn rotation_shape(
             .field("alternative")
             .is_none_or(|n| !rotate_call(n, array, source))
     {
-        return false;
+        return None;
     }
-    let Some(catch) = children(trial)
+    let catch = children(trial)
         .into_iter()
-        .find(|n| kind(*n) == "catch_clause")
-    else {
-        return false;
-    };
-    let Some(catch_body) = catch.field("body").map(children) else {
-        return false;
-    };
+        .find(|n| kind(*n) == "catch_clause")?;
+    let catch_body = catch.field("body").map(children)?;
+    let span = |n: Node<'_>| (n.start_byte(), n.end_byte());
     matches!(catch_body.as_slice(), &[only] if rotate_call(only, array, source))
+        .then(|| (span(condition), span(checksum)))
 }
 #[derive(Clone, Copy)]
 enum ReductionRegion {
@@ -797,20 +762,26 @@ fn table_reference_region(
     // References to a shadowing parameter are not escapes of the decoder.
     // Audit every decoder sharing this table, not just the first checksum leg,
     // in one pass over the references.
-    let mut sharing: HashMap<&str, Vec<&Decoder>> = HashMap::new();
     let mut alias_values = std::collections::HashSet::new();
+    // An alias repeats its decoder's producer call.
+    let mut producer_calls = Vec::new();
     for decoder in ctx.decoders.iter().filter(|other| other.table == d.table) {
-        sharing
-            .entry(decoder.name.as_str())
-            .or_default()
-            .push(decoder);
-        alias_values.extend(decoder.alias_value);
+        match decoder.alias_value {
+            Some(value) => {
+                alias_values.insert(value);
+            }
+            None => producer_calls.push(decoder.producer_call),
+        }
     }
     for &n in &nodes.scoping {
         if kind(n) != "identifier" {
             continue;
         }
-        let Some(decoders) = text(n, ctx.source).and_then(|name| sharing.get(name)) else {
+        let Some(decoder) = text(n, ctx.source)
+            .and_then(|name| ctx.scopes.declaration(name, n.start_byte()))
+            .and_then(|declaration| ctx.decoder(declaration))
+            .filter(|decoder| decoder.table == d.table)
+        else {
             continue;
         };
         let called = || {
@@ -820,14 +791,11 @@ fn table_reference_region(
                         .is_some_and(|f| f.byte_range() == n.byte_range())
             })
         };
-        let escapes = decoders.iter().any(|decoder| {
-            covers(decoder.visible, n.start_byte())
-                && ctx.resolves(&decoder.name, n.start_byte(), decoder.binding)
-                && !(covers(decoder.function, n.start_byte())
-                    || n.start_byte() == decoder.binding
-                    || alias_values.contains(&(n.start_byte(), n.end_byte()))
-                    || called())
-        });
+        let escapes = covers(decoder.visible, n.start_byte())
+            && !(covers(decoder.function, n.start_byte())
+                || n.start_byte() == decoder.binding
+                || alias_values.contains(&(n.start_byte(), n.end_byte()))
+                || called());
         if escapes {
             return None;
         }
@@ -853,9 +821,9 @@ fn table_reference_region(
             });
             !owner_parameter
                 && !covers(table.function, n.start_byte())
-                && !ctx.decoders.iter().any(|other| {
-                    other.table == d.table && covers(other.producer_call, n.start_byte())
-                })
+                && !producer_calls
+                    .iter()
+                    .any(|&call| covers(call, n.start_byte()))
                 && !covers(rotator, n.start_byte())
         })
         .collect();
@@ -929,26 +897,25 @@ fn visible_scope<'a>(parents: &Parents<'a>, node: Node<'a>) -> Span {
         up.block
     }
 }
-/// The identifiers assignments, updates and `for ... in/of` heads write.
-type Writes<'a> = HashMap<&'a str, Vec<Node<'a>>>;
+/// Where assignments, updates and `for ... in/of` heads write identifiers, by
+/// the declaration written.
+type Writes = IdMap<usize, Vec<usize>>;
 fn identifier_writes(
-    writes: &Writes<'_>,
-    name: &str,
+    writes: &Writes,
     visible: Span,
-    expected: usize,
-    scopes: &Scopes<'_>,
+    declaration: usize,
     allowed: Option<usize>,
 ) -> bool {
-    writes.get(name).into_iter().flatten().any(|n| {
-        Some(n.start_byte()) != allowed
-            && covers(visible, n.start_byte())
-            && scopes.resolves(name, n.start_byte(), expected)
-    })
+    writes
+        .get(&declaration)
+        .into_iter()
+        .flatten()
+        .any(|&at| Some(at) != allowed && covers(visible, at))
 }
-/// Every identifier write target, keyed by name, for [`identifier_writes`].
+/// Every identifier write target, for [`identifier_writes`].
 /// Destructuring writes each bound name; property targets write none.
-fn write_nodes<'a>(all: &[Node<'a>], source: &'a str) -> Option<Writes<'a>> {
-    let mut out: Writes<'a> = HashMap::new();
+fn write_nodes(all: &[Node<'_>], scopes: &Scopes<'_>, source: &str) -> Option<Writes> {
+    let mut out = Writes::default();
     for &n in all {
         if !matches!(
             kind(n),
@@ -968,8 +935,11 @@ fn write_nodes<'a>(all: &[Node<'a>], source: &'a str) -> Option<Writes<'a>> {
             vec![target]
         };
         for name in names {
-            if let Some(text) = text(name, source) {
-                out.entry(text).or_default().push(name);
+            let at = name.start_byte();
+            if let Some(declaration) =
+                text(name, source).and_then(|text| scopes.declaration(text, at))
+            {
+                out.entry(declaration).or_default().push(at);
             }
         }
     }
@@ -1047,6 +1017,10 @@ fn base64_text(encoded: &str) -> Option<String> {
     reason = "the 256-entry state is indexed modulo 256; the key index modulo its nonzero length"
 )]
 fn rc4(cipher: &str, key: &str) -> Option<String> {
+    // At most three bytes make one unit: an overlong key is not read at all.
+    if key.len() > 256 * 3 {
+        return None;
+    }
     let key: Vec<u16> = key.encode_utf16().collect();
     if key.is_empty() || key.len() > 256 {
         return None;
@@ -1311,11 +1285,16 @@ impl<'a> Scopes<'a> {
     fn bound(&self, name: &str, at: usize) -> bool {
         self.group(name, at).is_some()
     }
+    /// The declaration the reference to `name` at `at` certainly means.
+    fn declaration(&self, name: &str, at: usize) -> Option<usize> {
+        match self.declarations.get(self.group(name, at)?)?.as_slice() {
+            &[declaration] => Some(declaration),
+            _ => None,
+        }
+    }
     /// Whether the reference to `name` at `at` is certainly `declaration`.
     fn resolves(&self, name: &str, at: usize, declaration: usize) -> bool {
-        self.group(name, at)
-            .and_then(|g| self.declarations.get(g))
-            .is_some_and(|d| d.as_slice() == [declaration])
+        self.declaration(name, at) == Some(declaration)
     }
     // Keep ambiguous references in the immutability audit, while ignoring a
     // definite inner binding with the same spelling.
@@ -1324,35 +1303,18 @@ impl<'a> Scopes<'a> {
             .is_some_and(|g| self.groups.get(&declaration) == Some(g))
     }
 }
-/// The `items` called `name`, in order, through a position index.
-fn named<'s, T>(
-    names: &'s HashMap<String, Vec<usize>>,
-    name: &str,
-    items: &'s [T],
-) -> impl Iterator<Item = &'s T> {
-    names
-        .get(name)
-        .into_iter()
-        .flatten()
-        .filter_map(|&i| items.get(i))
-}
 impl<'a> Context<'a> {
     fn index(&mut self) {
-        self.object_names.clear();
-        for (i, o) in self.objects.iter().enumerate() {
-            self.object_names.entry(o.name.clone()).or_default().push(i);
-        }
-        self.proxy_names.clear();
-        for (i, p) in self.proxies.iter().enumerate() {
-            self.proxy_names.entry(p.name.clone()).or_default().push(i);
-        }
-        self.decoder_names.clear();
-        for (i, d) in self.decoders.iter().enumerate() {
-            self.decoder_names
-                .entry(d.name.clone())
-                .or_default()
-                .push(i);
-        }
+        let positions = |declarations: &mut dyn Iterator<Item = usize>| {
+            declarations.enumerate().map(|(i, at)| (at, i)).collect()
+        };
+        self.objects_at = positions(&mut self.objects.iter().map(|o| o.declaration));
+        self.proxies_at = positions(&mut self.proxies.iter().map(|p| p.binding));
+        self.decoders_at = positions(&mut self.decoders.iter().map(|d| d.binding));
+    }
+    /// The decoder or alias bound by `declaration`.
+    fn decoder(&self, declaration: usize) -> Option<&Decoder> {
+        self.decoders.get(*self.decoders_at.get(&declaration)?)
     }
     fn resolves(&self, name: &str, at: usize, declaration: usize) -> bool {
         self.scopes.resolves(name, at, declaration)
@@ -1383,21 +1345,36 @@ impl<'a> Context<'a> {
     }
     /// The object `name` at the identifier `at` reads, if it is a proxy object.
     fn object(&self, name: &str, at: usize) -> Option<&Object> {
-        named(&self.object_names, name, &self.objects)
-            .filter(|o| covers(o.visible, at) && self.resolves(name, at, o.declaration))
-            .min_by_key(|o| o.visible.1 - o.visible.0)
+        let declaration = self.scopes.declaration(name, at)?;
+        self.objects
+            .get(*self.objects_at.get(&declaration)?)
+            .filter(|o| covers(o.visible, at))
+    }
+    /// `value`, charged for the copy, so one step cannot copy megabytes.
+    fn copied(&self, value: &Val) -> Option<Val> {
+        if let Value::String(s) = &value.value {
+            self.spend(s.len() / 64)?;
+        }
+        Some(value.clone())
     }
     fn eval(&self, n: Node<'a>, env: &[(&str, Val)], depth: usize) -> Option<Val> {
         if depth > 48 {
             return None;
         }
-        self.spend(1)?;
+        // Finding a child reads its siblings, and comments are siblings.
+        self.spend(1 + n.child_count() as usize / 16)?;
         let raw = text(n, self.source)?;
         let bound = |name: &str| env.iter().any(|(k, _)| *k == name);
         match kind(n) {
             "number" => Some(Val::number(parse_number(raw)?)),
-            "string" | "string_literal" => Some(Val::string(raw_string(n, self.source)?)),
-            "identifier" => env.iter().find(|(k, _)| *k == raw).map(|(_, v)| v.clone()),
+            "string" | "string_literal" => {
+                self.spend(raw.len() / 64)?;
+                Some(Val::string(raw_string(n, self.source)?))
+            }
+            "identifier" => {
+                self.spend(env.len() / 16)?;
+                self.copied(env.iter().find(|(k, _)| *k == raw).map(|(_, v)| v)?)
+            }
             "parenthesized_expression" => self.eval(n.named_child(0)?, env, depth + 1),
             "unary_expression" => {
                 let arg = self.eval(n.field("argument")?, env, depth + 1)?;
@@ -1458,10 +1435,7 @@ impl<'a> Context<'a> {
                 if bound(name) {
                     return None;
                 }
-                self.object(name, object.start_byte())?
-                    .fields
-                    .get(&key)
-                    .cloned()
+                self.copied(self.object(name, object.start_byte())?.fields.get(&key)?)
             }
             "call_expression" => {
                 let function = n.field("function")?;
@@ -1474,20 +1448,23 @@ impl<'a> Context<'a> {
                 }
                 let at = function.start_byte();
                 let mut args = Vec::new();
-                for a in children(n.field("arguments")?) {
+                let arguments = n.field("arguments")?;
+                self.spend(arguments.child_count() as usize / 16)?;
+                for a in children(arguments) {
                     args.push(self.eval(a, env, depth + 1)?);
                 }
                 // A checksum can mix plain Base64 and RC4 lookups into the
                 // same rotated table. Resolve the actual callee while keeping
                 // the selected table and all lexical-binding checks.
                 let active_table = self.decoders.get(self.active).map(|d| d.table);
-                let d = named(&self.decoder_names, name, &self.decoders).find(|d| {
-                    Some(d.table) == active_table
-                        && d.name == name
-                        && covers(d.visible, at)
-                        && at >= d.available_at
-                        && self.resolves(name, at, d.binding)
-                });
+                let declaration = self.scopes.declaration(name, at);
+                let d = declaration
+                    .and_then(|declaration| self.decoder(declaration))
+                    .filter(|d| {
+                        Some(d.table) == active_table
+                            && covers(d.visible, at)
+                            && at >= d.available_at
+                    });
                 if let Some(d) = d {
                     let index = args.first()?.numeric() - d.offset;
                     if !index.is_finite() || index < 0. || index.fract() != 0. {
@@ -1530,13 +1507,10 @@ impl<'a> Context<'a> {
                         decoded: a.decoded,
                     });
                 }
-                let p = named(&self.proxy_names, name, &self.proxies)
-                    .filter(|p| {
-                        p.name == name
-                            && covers(p.visible, at)
-                            && self.resolves(name, at, p.binding)
-                    })
-                    .min_by_key(|p| p.visible.1 - p.visible.0)?;
+                let p = self
+                    .proxies
+                    .get(*self.proxies_at.get(&declaration?)?)
+                    .filter(|p| covers(p.visible, at))?;
                 if args.len() != p.parameters.len() {
                     return None;
                 }
@@ -1837,9 +1811,9 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         tables,
         objects: Vec::new(),
         proxies: Vec::new(),
-        object_names: HashMap::new(),
-        proxy_names: HashMap::new(),
-        decoder_names: HashMap::new(),
+        objects_at: IdMap::default(),
+        proxies_at: IdMap::default(),
+        decoders_at: IdMap::default(),
         decoders: Vec::new(),
         active: 0,
         rotation: 0,
@@ -1921,24 +1895,16 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             let safe = declarations.iter().all(|d| {
                 children(*d).into_iter().all(|v| {
                     declaration(v).is_some_and(|(name, value)| {
-                        kind(value) == "object"
-                            && text(name, source).is_some_and(|name| {
-                                named(&ctx.object_names, name, &ctx.objects)
-                                    .any(|o| o.scope == (f.start_byte(), f.end_byte()))
-                            })
+                        kind(value) == "object" && ctx.objects_at.contains_key(&name.start_byte())
                     })
                 })
             });
             if safe {
-                ctx.proxy_names
-                    .entry(name.clone())
-                    .or_default()
-                    .push(ctx.proxies.len());
+                let binding = f.field("name")?.start_byte();
+                ctx.proxies_at.insert(binding, ctx.proxies.len());
                 ctx.proxies.push(Proxy {
-                    binding: f.field("name")?.start_byte(),
+                    binding,
                     visible: visible_scope(&ctx.scopes.parents, f),
-                    name: name.clone(),
-                    scope: scope(&ctx.scopes.parents, f),
                     parameters: parameters.clone(),
                     result,
                 });
@@ -1981,14 +1947,6 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         else {
             continue;
         };
-        let Some(raw) = text(f, source) else {
-            continue;
-        };
-        let encoded = uri_decoding
-            && raw.contains(ALPHABET)
-            && raw.contains("fromCharCode")
-            && raw.contains("indexOf")
-            && raw.contains("charAt");
         let Some(assignment) = adjust.named_child(0) else {
             continue;
         };
@@ -2045,6 +2003,20 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
         {
             continue;
         }
+        let Some(raw) = text(f, source) else {
+            continue;
+        };
+        let inside = starting_within(all, (f.start_byte(), f.end_byte()));
+        // Readers may nest, and what follows reads each one whole.
+        if ctx.spend(raw.len() / 64 + inside.len() / 8).is_none() {
+            tracing::debug!(at = f.start_byte(), "string table readers too large");
+            return None;
+        }
+        let encoded = uri_decoding
+            && raw.contains(ALPHABET)
+            && raw.contains("fromCharCode")
+            && raw.contains("indexOf")
+            && raw.contains("charAt");
         // Plain table readers must consist solely of the index adjustment,
         // table read, lookup, and return. This rules out arbitrary transforms.
         let plain = !encoded;
@@ -2080,7 +2052,6 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             fields: HashMap::new(),
             forwards: HashMap::new(),
         };
-        let inside = starting_within(all, table_object.scope);
         if !immutable_object(&table_object, &ctx.scopes, source)
             || inside.iter().any(|n| {
                 kind(*n) == "call_expression"
@@ -2108,16 +2079,13 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                         .is_some_and(|v| v.numeric().to_bits() == 256f64.to_bits())
             });
         if !rc4 || reader_parameters.len() >= 2 {
-            ctx.decoder_names
-                .entry(name.clone())
-                .or_default()
-                .push(ctx.decoders.len());
+            let binding = f.field("name")?.start_byte();
+            ctx.decoders_at.insert(binding, ctx.decoders.len());
             ctx.decoders.push(Decoder {
-                binding: f.field("name")?.start_byte(),
+                binding,
                 visible: visible_scope(&ctx.scopes.parents, f),
                 function: (f.start_byte(), f.end_byte()),
                 producer_call: (table_call.start_byte(), table_call.end_byte()),
-                name,
                 table,
                 offset,
                 rc4,
@@ -2128,19 +2096,11 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             });
         }
     }
-    let writes = write_nodes(&nodes.writes, source)?;
+    let writes = write_nodes(&nodes.writes, &ctx.scopes, source)?;
     ctx.proxies
-        .retain(|p| !identifier_writes(&writes, &p.name, p.visible, p.binding, &ctx.scopes, None));
-    ctx.decoders.retain(|d| {
-        !identifier_writes(
-            &writes,
-            &d.name,
-            d.visible,
-            d.binding,
-            &ctx.scopes,
-            d.self_write,
-        )
-    });
+        .retain(|p| !identifier_writes(&writes, p.visible, p.binding, None));
+    ctx.decoders
+        .retain(|d| !identifier_writes(&writes, d.visible, d.binding, d.self_write));
     if ctx.decoders.len() > 8 || ctx.proxies.len() > 4096 {
         return None;
     }
@@ -2148,8 +2108,6 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     // Follow `const` and never-written `var` aliases, each from its own
     // declaration on. Each alias is audited below as another decoder: passing
     // it to unknown code is still an escape.
-    let mut declared: std::collections::HashSet<usize> =
-        ctx.decoders.iter().map(|d| d.binding).collect();
     let candidates: Vec<_> = nodes
         .declarators
         .iter()
@@ -2166,43 +2124,29 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 kind(p) == "variable_declaration"
                     || (kind(p) == "lexical_declaration"
                         && text(p, source).is_some_and(|s| s.trim_start().starts_with("const ")))
-            }) || declared.contains(&name.start_byte())
+            }) || ctx.decoders_at.contains_key(&name.start_byte())
             {
                 continue;
             }
             let Some(target_name) = text(value, source) else {
                 continue;
             };
-            let target = ctx.decoders.iter().find(|d| {
-                d.name == target_name
-                    && covers(d.visible, value.start_byte())
-                    && value.start_byte() >= d.available_at
-                    && ctx.resolves(target_name, value.start_byte(), d.binding)
-            });
+            let target = ctx
+                .scopes
+                .declaration(target_name, value.start_byte())
+                .and_then(|declaration| ctx.decoder(declaration))
+                .filter(|d| {
+                    covers(d.visible, value.start_byte()) && value.start_byte() >= d.available_at
+                });
             if let Some(target) = target.cloned() {
-                let Some(alias_name) = text(name, source) else {
-                    continue;
-                };
                 let mut alias = target;
-                alias_name.clone_into(&mut alias.name);
                 alias.binding = name.start_byte();
                 alias.visible = visible_scope(&ctx.scopes.parents, node);
                 alias.alias_value = Some((value.start_byte(), value.end_byte()));
                 alias.available_at = node.end_byte();
                 alias.self_write = None;
-                if !identifier_writes(
-                    &writes,
-                    &alias.name,
-                    alias.visible,
-                    alias.binding,
-                    &ctx.scopes,
-                    None,
-                ) {
-                    declared.insert(alias.binding);
-                    ctx.decoder_names
-                        .entry(alias.name.clone())
-                        .or_default()
-                        .push(ctx.decoders.len());
+                if !identifier_writes(&writes, alias.visible, alias.binding, None) {
+                    ctx.decoders_at.insert(alias.binding, ctx.decoders.len());
                     ctx.decoders.push(alias);
                     changed = true;
                     if ctx.decoders.len() > MAX_DECODERS {
@@ -2327,8 +2271,12 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
             if !rotates || !inside.iter().any(|n| kind(*n) == "while_statement") {
                 continue;
             }
+            let Some((exit, computed)) = rotation_shape(&ctx, function) else {
+                continue;
+            };
             for condition in inside.iter().filter(|n| kind(**n) == "binary_expression") {
-                if condition.field("operator").and_then(|n| text(n, source)) != Some("===")
+                if (condition.start_byte(), condition.end_byte()) != exit
+                    || condition.field("operator").and_then(|n| text(n, source)) != Some("===")
                     || condition.field("right").and_then(|n| text(n, source)) != Some(local)
                 {
                     continue;
@@ -2339,7 +2287,7 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
                 let Some(&checksum) = declared.get(check_name) else {
                     continue;
                 };
-                if !rotation_shape(&ctx, function, *condition, checksum) {
+                if (checksum.start_byte(), checksum.end_byte()) != computed {
                     continue;
                 }
                 let Some(region) =
@@ -2422,3 +2370,69 @@ pub fn decode(source: &str, tree: &Tree) -> Option<String> {
     reason = "failed fixture reductions should fail the test"
 )]
 mod tests;
+
+#[cfg(test)]
+mod cost_tests {
+    use super::decode;
+
+    /// A reducible source with `rotator` at the start of its rotation loop's
+    /// function and `rest` at the end.
+    fn reduce(rotator: &str, rest: &str) -> Option<String> {
+        let entries: String = (0..17).map(|i| format!(", 'x{i}'")).collect();
+        let source = format!(
+            "function table() {{ const values = ['11a', '22b', 'Chrome'{entries}];
+  table = function() {{ return values; }}; return table(); }}
+function decode(i) {{ i = i - 16; const values = table(); let value = values[i]; return value; }}
+(function(t, expected) {{ {rotator} const values = t();
+  while (!![]) {{ try {{ const result = parseInt(decode(16)); if (result === expected) break;
+  else values.push(values.shift()); }} catch (e) {{ values.push(values.shift()); }} }}
+}})(table, 22);
+console.log(decode(17), decode(18), decode(19)); {rest}"
+        );
+        decode(&source, &crate::script::javascript(&source)?)
+    }
+
+    #[test]
+    fn long_literals_and_reused_names_cost_what_they_read() {
+        // Doubling proxies over one long literal, which each leaf decodes.
+        let mut proxies = format!(
+            "function p0(){{return parseInt('{}')}}",
+            "\\x41".repeat(5000)
+        );
+        for i in 1..20 {
+            let below = i - 1;
+            proxies += &format!("function p{i}(){{return parseInt(p{below}()+p{below}())}}");
+        }
+        let out = reduce("", &proxies).unwrap();
+        assert!(out.contains("console.log(\"Chrome\", \"x0\", \"x1\")"));
+        // Proxies and writes that share a name but not a scope.
+        let same = "{function p(){return decode(17)}let q=p();q=1}".repeat(1000);
+        assert!(reduce("", &same).is_some_and(|out| out.contains("let q=\"Chrome\"")));
+    }
+
+    #[test]
+    fn the_rotation_loop_is_read_once_per_function() {
+        // Comparisons inside a proxied object, each like the loop's own.
+        let fields: String = (0..400)
+            .map(|i| format!("const o{i} = {{ a: 1 }};"))
+            .collect();
+        assert!(reduce(&fields, "").is_some());
+        let decoys = format!(
+            "{fields} const values2 = () => {{ {} }};",
+            "result === expected;".repeat(1000)
+        );
+        assert!(reduce(&decoys, "").is_none());
+    }
+
+    #[test]
+    fn nested_readers_are_not_searched_whole() {
+        let depth = 2000;
+        let nested = format!(
+            "var u = 'decodeURIComponent'; {}'{}'{}",
+            "function a(b) { c; d; ".repeat(depth),
+            super::ALPHABET,
+            "}".repeat(depth)
+        );
+        assert!(reduce("", &nested).is_some());
+    }
+}

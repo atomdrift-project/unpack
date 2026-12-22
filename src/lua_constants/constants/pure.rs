@@ -3,21 +3,21 @@
 //! statement, with loops unrolled up to `MAX_LOOP`.
 
 use super::{
-    BlockTrace, Env, Flow, Folder, Key, MAX_DEPTH, MAX_LOOP, MAX_TABLE, Value, child, children,
-    number, replace_aliases, text, truth,
+    BlockTrace, Env, Flow, Folder, ITEMS_PER_STEP, Key, MAX_DEPTH, MAX_LOOP, MAX_TABLE,
+    SCANNED_PER_STEP, Scope, Value, child, children, number, replace_aliases, text, truth,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use tree_sitter::Node;
 
-impl Folder<'_> {
-    pub(super) fn helper<'t>(
+impl<'s> Folder<'s> {
+    pub(super) fn helper(
         &mut self,
-        f: Node<'t>,
-        args: &[Value<'t>],
-        outer: &Env<'t>,
+        f: Node<'s>,
+        args: &[Value<'s>],
+        outer: &Env<'s>,
         depth: usize,
-    ) -> Value<'t> {
+    ) -> Value<'s> {
         if depth > MAX_DEPTH {
             return Value::Unknown;
         }
@@ -26,71 +26,64 @@ impl Folder<'_> {
         };
         // No calls, closures, conditionals or mutation through captured tables.
         // This recognises literal permutation/join and array lookup helpers.
-        if !pure_shape(body, f.child_by_field_name("parameters"), self.source) {
+        self.charge(f.named_child_count() / ITEMS_PER_STEP);
+        let source = self.source;
+        let pure = *self
+            .pure_shapes
+            .entry(f.id())
+            .or_insert_with(|| pure_shape(body, f.child_by_field_name("parameters"), source));
+        if !pure {
             return Value::Unknown;
         }
-        let mut env = outer.clone();
+        let mut env = self.snapshot(outer);
         let Some(params) = f.child_by_field_name("parameters") else {
             return Value::Unknown;
         };
-        for (i, p) in children(params).into_iter().enumerate() {
+        for (i, p) in self.children(params).into_iter().enumerate() {
             env.insert(
-                text(p, self.source).to_string(),
+                text(p, self.source),
                 args.get(i).cloned().unwrap_or(Value::Nil),
             );
         }
         let inserted_mark = self.pure_inserted.len();
-        let flow = self.pure_block(body, &mut env, depth);
+        let scope = self.scope(body);
+        let flow = self.pure_statements(&scope.statements, &mut env, depth);
         self.pure_inserted.truncate(inserted_mark);
         match flow {
             Some(Flow::Return(v)) => v,
             _ => Value::Unknown,
         }
     }
-    pub(super) fn pure_block<'t>(
-        &mut self,
-        n: Node<'t>,
-        env: &mut Env<'t>,
-        depth: usize,
-    ) -> Option<Flow<'t>> {
-        self.pure_block_cursor(n, env, depth)
+    /// The statements and locals of block `body`, read once.
+    fn scope(&mut self, body: Node<'s>) -> Rc<Scope<'s>> {
+        if let Some(known) = self.scopes.get(&body.id()) {
+            return Rc::clone(known);
+        }
+        let statements = self.children(body);
+        let mut locals = Vec::new();
+        for &st in &statements {
+            if st.kind() == "variable_declaration"
+                && let Some(vars) = declared(st)
+            {
+                locals.extend(children(vars).into_iter().map(|v| text(v, self.source)));
+            }
+        }
+        locals.sort_unstable();
+        locals.dedup();
+        let scope = Rc::new(Scope { statements, locals });
+        self.scopes.insert(body.id(), Rc::clone(&scope));
+        scope
     }
-    pub(super) fn scoped<'t>(
+    /// Run block `scope` with `bindings` added, then restore the names it
+    /// declared.
+    fn scoped(
         &mut self,
-        body: Node<'t>,
-        env: &mut Env<'t>,
-        bindings: &[(&str, Value<'t>)],
+        scope: &Scope<'s>,
+        env: &mut Env<'s>,
+        bindings: &[(&'s str, Value<'s>)],
         depth: usize,
-    ) -> Option<Flow<'t>> {
-        let hidden = collect_body_locals(body, self.source);
-        self.scoped_run(ScopeBody::Node(body), &hidden, env, bindings, depth)
-    }
-
-    fn scoped_prepared<'t>(
-        &mut self,
-        statements: &[Node<'t>],
-        body_hidden: &[&str],
-        env: &mut Env<'t>,
-        bindings: &[(&str, Value<'t>)],
-        depth: usize,
-    ) -> Option<Flow<'t>> {
-        self.scoped_run(
-            ScopeBody::Slice(statements),
-            body_hidden,
-            env,
-            bindings,
-            depth,
-        )
-    }
-
-    fn scoped_run<'t>(
-        &mut self,
-        body: ScopeBody<'_, 't>,
-        body_hidden: &[&str],
-        env: &mut Env<'t>,
-        bindings: &[(&str, Value<'t>)],
-        depth: usize,
-    ) -> Option<Flow<'t>> {
+    ) -> Option<Flow<'s>> {
+        self.charge(scope.locals.len() / ITEMS_PER_STEP);
         // When a shadowed name currently holds a table or closure capturing a
         // table, `replace_aliases` on another alias inside the block must also
         // update that outer binding after exit; fall back to snapshot cloning.
@@ -99,43 +92,34 @@ impl Folder<'_> {
                 env.get(*name),
                 Some(Value::Table(_) | Value::Function(_, _))
             )
-        }) || body_hidden.iter().any(|name| {
+        }) || scope.locals.iter().any(|name| {
             matches!(
                 env.get(*name),
                 Some(Value::Table(_) | Value::Function(_, _))
             )
         });
         if shadows_aliased {
-            return self.scoped_cloned(body, body_hidden, env, bindings, depth);
+            return self.scoped_cloned(scope, env, bindings, depth);
         }
 
         let inserted_mark = self.pure_inserted.len();
-        let mut saved: Vec<(String, Option<Value<'t>>)> = Vec::new();
+        let mut saved: Vec<(&str, Option<Value<'s>>)> = Vec::new();
         for (name, value) in bindings {
-            if let Some(slot) = env.get_mut(*name) {
-                let old = std::mem::replace(slot, value.clone());
-                saved.push(((*name).to_owned(), Some(old)));
-            } else {
-                env.insert((*name).to_owned(), value.clone());
-                saved.push(((*name).to_owned(), None));
-            }
+            saved.push((*name, env.insert(name, value.clone())));
         }
-        for &name in body_hidden {
+        for &name in &scope.locals {
             if !bindings.iter().any(|(b, _)| *b == name) {
-                saved.push((name.to_owned(), env.get(name).cloned()));
+                saved.push((name, env.get(name).cloned()));
             }
         }
-        let result = match body {
-            ScopeBody::Node(node) => self.pure_block_cursor(node, env, depth + 1),
-            ScopeBody::Slice(stmts) => self.pure_statements(stmts, env, depth + 1),
-        };
+        let result = self.pure_statements(&scope.statements, env, depth + 1);
         let Some(flow) = result else {
             self.pure_inserted.truncate(inserted_mark);
             return None;
         };
         while self.pure_inserted.len() > inserted_mark {
             if let Some(key) = self.pure_inserted.pop() {
-                env.remove(&key);
+                env.remove(key);
             }
         }
         for (name, old) in saved.into_iter().rev() {
@@ -144,34 +128,31 @@ impl Folder<'_> {
                     env.insert(name, value);
                 }
                 None => {
-                    env.remove(&name);
+                    env.remove(name);
                 }
             }
         }
         Some(flow)
     }
 
-    fn scoped_cloned<'t>(
+    fn scoped_cloned(
         &mut self,
-        body: ScopeBody<'_, 't>,
-        body_hidden: &[&str],
-        env: &mut Env<'t>,
-        bindings: &[(&str, Value<'t>)],
+        scope: &Scope<'s>,
+        env: &mut Env<'s>,
+        bindings: &[(&'s str, Value<'s>)],
         depth: usize,
-    ) -> Option<Flow<'t>> {
-        let mut local = env.clone();
+    ) -> Option<Flow<'s>> {
+        let mut local = self.snapshot(env);
         for (name, value) in bindings {
-            local.insert((*name).to_owned(), value.clone());
+            local.insert(name, value.clone());
         }
         let inserted_mark = self.pure_inserted.len();
-        let result = match body {
-            ScopeBody::Node(node) => self.pure_block_cursor(node, &mut local, depth + 1),
-            ScopeBody::Slice(stmts) => self.pure_statements(stmts, &mut local, depth + 1),
-        };
+        let result = self.pure_statements(&scope.statements, &mut local, depth + 1);
         self.pure_inserted.truncate(inserted_mark);
         let flow = result?;
-        let is_hidden =
-            |name: &str| body_hidden.contains(&name) || bindings.iter().any(|(b, _)| *b == name);
+        let is_hidden = |name: &str| {
+            scope.locals.binary_search(&name).is_ok() || bindings.iter().any(|(b, _)| *b == name)
+        };
         // Carry table mutations through aliases even when the loop iterator
         // shadows one alias. Branch snapshots retain their own old Rc values.
         let mut changed = Vec::new();
@@ -185,7 +166,8 @@ impl Folder<'_> {
             }
         }
         for (old, new) in changed {
-            replace_aliases(env, &old, &new);
+            let scanned = replace_aliases(env, &old, &Value::Table(new));
+            self.charge(scanned / SCANNED_PER_STEP);
         }
         for (name, value) in env.iter_mut() {
             if !is_hidden(name)
@@ -197,13 +179,13 @@ impl Folder<'_> {
         Some(flow)
     }
     /// The branch an `if` or `elseif` takes, run to completion.
-    pub(super) fn pure_if<'t>(
+    pub(super) fn pure_if(
         &mut self,
-        st: Node<'t>,
-        env: &mut Env<'t>,
+        st: Node<'s>,
+        env: &mut Env<'s>,
         depth: usize,
         trace: &mut BlockTrace,
-    ) -> Option<Flow<'t>> {
+    ) -> Option<Flow<'s>> {
         let condition = self.eval(
             st.child_by_field_name("condition")?,
             env,
@@ -213,7 +195,10 @@ impl Folder<'_> {
         );
         if truth(&condition)? {
             return match st.child_by_field_name("consequence") {
-                Some(body) => self.scoped(body, env, &[], depth + 1),
+                Some(body) => {
+                    let scope = self.scope(body);
+                    self.scoped(&scope, env, &[], depth + 1)
+                }
                 None => Some(Flow::Continue),
             };
         }
@@ -240,15 +225,16 @@ impl Folder<'_> {
     }
     /// A numeric `for`, or a `for` over `ipairs(t)`, unrolled up to `MAX_LOOP`
     /// iterations.
-    pub(super) fn pure_for<'t>(
+    pub(super) fn pure_for(
         &mut self,
-        st: Node<'t>,
-        env: &mut Env<'t>,
+        st: Node<'s>,
+        env: &mut Env<'s>,
         depth: usize,
         trace: &mut BlockTrace,
-    ) -> Option<Flow<'t>> {
+    ) -> Option<Flow<'s>> {
         let cl = st.child_by_field_name("clause")?;
         let body = st.child_by_field_name("body")?;
+        self.charge(cl.named_child_count() / ITEMS_PER_STEP);
         if cl.kind() == "for_numeric_clause" {
             let start = self.eval(
                 cl.child_by_field_name("start")?,
@@ -268,20 +254,14 @@ impl Folder<'_> {
                 return None;
             }
             let name = text(cl.child_by_field_name("name")?, self.source);
-            let (body_stmts, body_hidden) = prepare_scope(body, self.source);
+            let scope = self.scope(body);
             let mut count = 0;
             while if step > 0. { x <= end } else { x >= end } {
                 count += 1;
                 if count > MAX_LOOP {
                     return None;
                 }
-                match self.scoped_prepared(
-                    &body_stmts,
-                    &body_hidden,
-                    env,
-                    &[(name, Value::Number(x))],
-                    depth + 1,
-                )? {
+                match self.scoped(&scope, env, &[(name, Value::Number(x))], depth + 1)? {
                     Flow::Continue => (),
                     Flow::Break => break,
                     f @ Flow::Return(_) => return Some(f),
@@ -289,8 +269,8 @@ impl Folder<'_> {
                 x += step;
             }
         } else {
-            let expr = child(cl, "expression_list")?;
-            let args = children(expr);
+            let expr = self.child(cl, "expression_list")?;
+            let args = self.children(expr);
             let [call] = args.as_slice() else {
                 return None;
             };
@@ -305,17 +285,17 @@ impl Folder<'_> {
                 true,
                 trace,
             );
-            if !matches!(name,Value::Native(ref n) if n=="ipairs") {
+            if !matches!(name,Value::Native(ref n) if &**n=="ipairs") {
                 return None;
             }
-            let args = children(call.child_by_field_name("arguments")?);
+            let args = self.children(call.child_by_field_name("arguments")?);
             let [table_arg] = args.as_slice() else {
                 return None;
             };
             let Value::Table(table) = self.eval(*table_arg, env, depth + 1, true, trace) else {
                 return None;
             };
-            let var_list = child(cl, "variable_list")?;
+            let var_list = self.child(cl, "variable_list")?;
             let mut vc = var_list.walk();
             let names: Vec<&str> = var_list
                 .named_children(&mut vc)
@@ -326,7 +306,7 @@ impl Folder<'_> {
                 [first, second] => (*first, Some(*second)),
                 _ => return None,
             };
-            let (body_stmts, body_hidden) = prepare_scope(body, self.source);
+            let scope = self.scope(body);
             for i in 1..=MAX_LOOP {
                 let Ok(index) = i64::try_from(i) else {
                     break;
@@ -335,9 +315,8 @@ impl Folder<'_> {
                     break;
                 };
                 let flow = if let Some(second_name) = second_name {
-                    self.scoped_prepared(
-                        &body_stmts,
-                        &body_hidden,
+                    self.scoped(
+                        &scope,
                         env,
                         &[
                             (first_name, Value::Number(i as f64)),
@@ -346,9 +325,8 @@ impl Folder<'_> {
                         depth + 1,
                     )?
                 } else {
-                    self.scoped_prepared(
-                        &body_stmts,
-                        &body_hidden,
+                    self.scoped(
+                        &scope,
                         env,
                         &[(first_name, Value::Number(i as f64))],
                         depth + 1,
@@ -363,12 +341,12 @@ impl Folder<'_> {
         }
         Some(Flow::Continue)
     }
-    pub(super) fn pure_statements<'t>(
+    pub(super) fn pure_statements(
         &mut self,
-        statements: &[Node<'t>],
-        env: &mut Env<'t>,
+        statements: &[Node<'s>],
+        env: &mut Env<'s>,
         depth: usize,
-    ) -> Option<Flow<'t>> {
+    ) -> Option<Flow<'s>> {
         let mut trace = BlockTrace::default();
         for &st in statements {
             let flow = self.pure_statement(st, env, depth, &mut trace)?;
@@ -379,50 +357,32 @@ impl Folder<'_> {
         Some(Flow::Continue)
     }
 
-    fn pure_block_cursor<'t>(
+    fn pure_statement(
         &mut self,
-        body: Node<'t>,
-        env: &mut Env<'t>,
-        depth: usize,
-    ) -> Option<Flow<'t>> {
-        let mut trace = BlockTrace::default();
-        let mut cursor = body.walk();
-        for st in body.named_children(&mut cursor) {
-            let flow = self.pure_statement(st, env, depth, &mut trace)?;
-            if !matches!(flow, Flow::Continue) {
-                return Some(flow);
-            }
-        }
-        Some(Flow::Continue)
-    }
-
-    fn pure_statement<'t>(
-        &mut self,
-        st: Node<'t>,
-        env: &mut Env<'t>,
+        st: Node<'s>,
+        env: &mut Env<'s>,
         depth: usize,
         trace: &mut BlockTrace,
-    ) -> Option<Flow<'t>> {
+    ) -> Option<Flow<'s>> {
         if !self.budget(depth) {
             return None;
         }
+        self.charge(st.named_child_count() / ITEMS_PER_STEP);
         let flow = match st.kind() {
             "comment" | "empty_statement" => Flow::Continue,
             "variable_declaration" => {
-                if let Some(a) = child(st, "assignment_statement") {
+                if let Some(a) = self.child(st, "assignment_statement") {
                     if !self.assign(a, env, depth + 1, true, trace) {
                         return None;
                     }
-                } else if let Some(vars) = child(st, "variable_list") {
-                    let mut vc = vars.walk();
-                    for v in vars.named_children(&mut vc) {
+                } else if let Some(vars) = self.child(st, "variable_list") {
+                    for v in self.children(vars) {
                         let name = text(v, self.source);
                         if let Some(slot) = env.get_mut(name) {
                             *slot = Value::Nil;
                         } else {
-                            let owned = name.to_owned();
-                            self.pure_inserted.push(owned.clone());
-                            env.insert(owned, Value::Nil);
+                            self.pure_inserted.push(name);
+                            env.insert(name, Value::Nil);
                         }
                     }
                 }
@@ -435,8 +395,9 @@ impl Folder<'_> {
                 Flow::Continue
             }
             "return_statement" => {
-                let v = child(st, "expression_list")
-                    .and_then(|e| children(e).first().copied())
+                let v = self
+                    .child(st, "expression_list")
+                    .and_then(|e| self.children(e).first().copied())
                     .map_or(Value::Nil, |e| self.eval(e, env, depth + 1, true, trace));
                 if matches!(v, Value::Unknown) {
                     return None;
@@ -445,13 +406,14 @@ impl Folder<'_> {
             }
             "break_statement" => Flow::Break,
             "do_statement" | "else_statement" => {
-                self.scoped(st.child_by_field_name("body")?, env, &[], depth + 1)?
+                let scope = self.scope(st.child_by_field_name("body")?);
+                self.scoped(&scope, env, &[], depth + 1)?
             }
             "if_statement" | "elseif_statement" => self.pure_if(st, env, depth, trace)?,
             "while_statement" => {
                 let cond_node = st.child_by_field_name("condition")?;
                 let body_node = st.child_by_field_name("body")?;
-                let (body_stmts, body_hidden) = prepare_scope(body_node, self.source);
+                let scope = self.scope(body_node);
                 let mut count = 0;
                 loop {
                     let c = self.eval(cond_node, env, depth + 1, true, trace);
@@ -462,7 +424,7 @@ impl Folder<'_> {
                     if count > MAX_LOOP {
                         return None;
                     }
-                    match self.scoped_prepared(&body_stmts, &body_hidden, env, &[], depth + 1)? {
+                    match self.scoped(&scope, env, &[], depth + 1)? {
                         Flow::Continue => (),
                         Flow::Break => break,
                         f @ Flow::Return(_) => return Some(f),
@@ -473,23 +435,27 @@ impl Folder<'_> {
             "for_statement" => self.pure_for(st, env, depth, trace)?,
             "function_call" => {
                 let name = self.eval(st.child_by_field_name("name")?, env, depth + 1, true, trace);
-                if !matches!(name,Value::Native(ref n) if n=="table.insert") {
+                if !matches!(name,Value::Native(ref n) if &**n=="table.insert") {
                     return None;
                 }
-                let args: Vec<_> = children(st.child_by_field_name("arguments")?)
+                let nodes = self.children(st.child_by_field_name("arguments")?);
+                let args: Vec<_> = nodes
                     .iter()
                     .map(|n| self.eval(*n, env, depth + 1, true, trace))
                     .collect();
-                let [Value::Table(table), value] = args.as_slice() else {
+                let (Ok([Value::Table(table), value]), Some(target)) =
+                    (<[_; 2]>::try_from(args), nodes.first())
+                else {
                     return None;
                 };
                 if matches!(value, Value::Unknown) || table.len() >= MAX_TABLE {
                     return None;
                 }
-                let mut updated = (**table).clone();
-                let index = i64::try_from(updated.sequence_len() + 1).ok()?;
-                updated.insert(Key::Number(index), value.clone());
-                replace_aliases(env, table, &Rc::new(updated));
+                let index = i64::try_from(table.sequence_len() + 1).ok()?;
+                // An expression is never a bound name, so it takes the copy.
+                self.write_table(env, text(*target, self.source), table, |table| {
+                    table.insert(Key::Number(index), value);
+                });
                 Flow::Continue
             }
             _ => {
@@ -500,57 +466,14 @@ impl Folder<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ScopeBody<'a, 't> {
-    Node(Node<'t>),
-    Slice(&'a [Node<'t>]),
+/// The variable list of declaration `st`.
+fn declared(st: Node<'_>) -> Option<Node<'_>> {
+    child(st, "assignment_statement")
+        .and_then(|a| child(a, "variable_list"))
+        .or_else(|| child(st, "variable_list"))
 }
 
-fn collect_body_locals<'s>(body: Node<'_>, source: &'s str) -> Vec<&'s str> {
-    let mut hidden = Vec::new();
-    let mut cursor = body.walk();
-    for st in body.named_children(&mut cursor) {
-        if st.kind() == "variable_declaration" {
-            let vars = child(st, "assignment_statement")
-                .and_then(|a| child(a, "variable_list"))
-                .or_else(|| child(st, "variable_list"));
-            if let Some(vars) = vars {
-                let mut vc = vars.walk();
-                for v in vars.named_children(&mut vc) {
-                    let name = text(v, source);
-                    if !hidden.contains(&name) {
-                        hidden.push(name);
-                    }
-                }
-            }
-        }
-    }
-    hidden
-}
-
-fn prepare_scope<'t, 's>(body: Node<'t>, source: &'s str) -> (Vec<Node<'t>>, Vec<&'s str>) {
-    let statements = children(body);
-    let mut hidden = Vec::new();
-    for &st in &statements {
-        if st.kind() == "variable_declaration" {
-            let vars = child(st, "assignment_statement")
-                .and_then(|a| child(a, "variable_list"))
-                .or_else(|| child(st, "variable_list"));
-            if let Some(vars) = vars {
-                let mut vc = vars.walk();
-                for v in vars.named_children(&mut vc) {
-                    let name = text(v, source);
-                    if !hidden.contains(&name) {
-                        hidden.push(name);
-                    }
-                }
-            }
-        }
-    }
-    (statements, hidden)
-}
-
-pub(super) fn pure_shape(n: Node<'_>, params: Option<Node<'_>>, source: &str) -> bool {
+fn pure_shape(n: Node<'_>, params: Option<Node<'_>>, source: &str) -> bool {
     let mut locals: BTreeSet<String> = params
         .map(children)
         .unwrap_or_default()
@@ -565,11 +488,9 @@ pub(super) fn pure_shape(n: Node<'_>, params: Option<Node<'_>>, source: &str) ->
             return false;
         }
         if node.kind() == "variable_declaration" {
-            let vars = child(node, "assignment_statement")
-                .and_then(|a| child(a, "variable_list"))
-                .or_else(|| child(node, "variable_list"));
             locals.extend(
-                vars.map(children)
+                declared(node)
+                    .map(children)
                     .unwrap_or_default()
                     .iter()
                     .map(|v| text(*v, source).to_owned()),

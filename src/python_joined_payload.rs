@@ -33,6 +33,16 @@ const MAX_SINKS: usize = 32;
 const FUEL: usize = 1_000_000;
 /// Bytes copied out of bindings per file.
 const MAX_COPIED: usize = 4 * MAX_VALUE;
+/// Most strings one list may hold. `a.extend(a)` doubles a list of empty
+/// strings without adding a byte of text.
+const MAX_ITEMS: usize = 1 << 20;
+/// Memory one list item takes besides its text, charged when it is copied.
+const ITEM_COST: usize = 32;
+/// Most payload bytes returned per file.
+const MAX_OUTPUT: usize = 4 * MAX_VALUE;
+/// Most memory the xz decoder may use. A stream names its own dictionary
+/// size, up to 4 GiB; `xz -9` needs 65 MiB.
+const XZ_MEMORY: u64 = 128 * 1024 * 1024;
 /// Nodes walked looking for decoder calls.
 const MAX_NODES: usize = 2_000_000;
 
@@ -99,6 +109,8 @@ enum Value {
     },
     List {
         items: Vec<String>,
+        /// The items' text bytes together, kept so an append costs no scan.
+        bytes: usize,
         offset: usize,
     },
 }
@@ -175,7 +187,7 @@ impl Eval<'_> {
                 let value = env.get(self.text(node)?)?;
                 let size = match value {
                     Value::Text { text, .. } => text.len(),
-                    Value::List { items, .. } => items.iter().map(String::len).sum(),
+                    Value::List { items, bytes, .. } => bytes + items.len() * ITEM_COST,
                 };
                 self.copied = self.copied.saturating_add(size);
                 if self.copied > MAX_COPIED {
@@ -201,6 +213,7 @@ impl Eval<'_> {
                 }
                 Some(Value::List {
                     items,
+                    bytes: total,
                     offset: node.start_byte(),
                 })
             }
@@ -229,14 +242,15 @@ impl Eval<'_> {
                             return None;
                         };
                         let [arg] = args.as_slice() else { return None };
-                        let Value::List { items, offset } = self.eval(*arg, env, depth + 1)? else {
+                        let Value::List {
+                            items,
+                            bytes,
+                            offset,
+                        } = self.eval(*arg, env, depth + 1)?
+                        else {
                             return None;
                         };
-                        let total = items
-                            .iter()
-                            .map(String::len)
-                            .sum::<usize>()
-                            .checked_add(sep.len().checked_mul(items.len())?)?;
+                        let total = bytes.checked_add(sep.len().checked_mul(items.len())?)?;
                         if total > MAX_VALUE {
                             return None;
                         }
@@ -363,6 +377,7 @@ impl Eval<'_> {
 fn list_of(value: Value) -> Value {
     match value {
         Value::Text { text, offset, .. } => Value::List {
+            bytes: text.len(),
             items: vec![text],
             offset,
         },
@@ -396,27 +411,58 @@ fn concat(left: Value, right: Value) -> Option<Value> {
                 offset: if seed { other } else { offset.min(other) },
             })
         }
-        (Value::List { mut items, offset }, Value::List { items: more, .. }) => {
-            let total: usize = items.iter().chain(&more).map(String::len).sum();
-            if total > MAX_VALUE {
+        (
+            Value::List {
+                mut items,
+                bytes,
+                offset,
+            },
+            Value::List {
+                items: more,
+                bytes: added,
+                ..
+            },
+        ) => {
+            let bytes = bytes + added;
+            if bytes > MAX_VALUE || items.len() + more.len() > MAX_ITEMS {
                 return None;
             }
             items.extend(more);
-            Some(Value::List { items, offset })
+            Some(Value::List {
+                items,
+                bytes,
+                offset,
+            })
         }
         _ => None,
     }
 }
 
-/// The statement containing `node` whose parent is a block or the module.
-fn statement_of(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    let mut current = node;
-    loop {
-        let parent = current.parent()?;
-        if matches!(parent.kind(), "block" | "module") {
-            return Some((current, parent));
-        }
-        current = parent;
+/// Where a decoder call sits: its innermost and outermost statements, each
+/// with the block or module that holds it.
+struct Site<'t> {
+    statement: Node<'t>,
+    block: Node<'t>,
+    top: Node<'t>,
+    module: Node<'t>,
+}
+
+impl<'t> Site<'t> {
+    /// The site of `node`, whose ancestors are `path`, outermost first.
+    ///
+    /// The path comes from the tree walk because `Node::parent` searches down
+    /// from the root: climbing a deep tree with it takes quadratic time.
+    fn new(path: &[Node<'t>], node: Node<'t>) -> Option<Self> {
+        let child = |index: usize| path.get(index + 1).copied().unwrap_or(node);
+        let block = path
+            .iter()
+            .rposition(|n| matches!(n.kind(), "block" | "module"))?;
+        Some(Self {
+            statement: child(block),
+            block: *path.get(block)?,
+            top: child(0),
+            module: *path.first()?,
+        })
     }
 }
 
@@ -459,7 +505,9 @@ fn inflate(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         }
         [0x1f, 0x8b, ..] => Some((read_all(flate2::read::GzDecoder::new(data))?, "gzip")),
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
-            Some((read_all(xz2::read::XzDecoder::new(data))?, "xz"))
+            let stream = xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, 0).ok()?;
+            let reader = xz2::read::XzDecoder::new_stream(data, stream);
+            Some((read_all(reader)?, "xz"))
         }
         _ => None,
     }
@@ -484,6 +532,7 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Payload> {
     }
     let mut sinks = Vec::new();
     let mut cursor = tree.walk();
+    let mut path = Vec::new();
     let mut visited = 0usize;
     'walk: loop {
         let node = cursor.node();
@@ -493,19 +542,25 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Payload> {
         }
         if node.kind() == "call"
             && let Some(name) = decoder_name(source, node)
+            && let Some(site) = Site::new(&path, node)
         {
-            sinks.push((node, name));
+            sinks.push((node, name, site));
             if sinks.len() == MAX_SINKS {
                 break;
             }
         }
-        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+        if cursor.goto_first_child() {
+            path.push(node);
+            continue;
+        }
+        if cursor.goto_next_sibling() {
             continue;
         }
         loop {
             if !cursor.goto_parent() {
                 break 'walk;
             }
+            path.pop();
             if cursor.goto_next_sibling() {
                 break;
             }
@@ -517,13 +572,21 @@ pub fn decode(source: &str, tree: &Tree) -> Vec<Payload> {
         copied: 0,
     };
     let mut out: Vec<Payload> = Vec::new();
-    for (call, name) in sinks {
-        let Some(payload) = sink(&mut eval, call, name) else {
+    let mut room = MAX_OUTPUT;
+    for (call, name, site) in sinks {
+        let Some(payload) = sink(&mut eval, call, name, &site) else {
             continue;
         };
-        if !out.iter().any(|seen| seen.data == payload.data) {
-            out.push(payload);
+        if out.iter().any(|seen| seen.data == payload.data) {
+            continue;
         }
+        // One that does not fit is skipped, so it cannot hide a smaller one.
+        let Some(left) = room.checked_sub(payload.data.len()) else {
+            tracing::debug!(offset = payload.offset, "payload past the output limit");
+            continue;
+        };
+        room = left;
+        out.push(payload);
     }
     out
 }
@@ -540,24 +603,19 @@ fn decoder_name(source: &str, call: Node<'_>) -> Option<&'static str> {
     DECODERS.iter().copied().find(|&d| d == text)
 }
 
-fn sink(eval: &mut Eval<'_>, call: Node<'_>, name: &'static str) -> Option<Payload> {
+fn sink(
+    eval: &mut Eval<'_>,
+    call: Node<'_>,
+    name: &'static str,
+    site: &Site<'_>,
+) -> Option<Payload> {
     let argument = call.child_by_field_name("arguments")?.named_child(0)?;
-    let (statement, block) = statement_of(call)?;
     // The module's bindings before the outermost statement, then the
     // innermost block's before this one.
     let mut env = HashMap::new();
-    let mut top = statement;
-    while let Some(parent) = top.parent() {
-        if parent.kind() == "module" {
-            break;
-        }
-        top = parent;
-    }
-    if let Some(module) = top.parent() {
-        eval.block_env(module, top, &mut env);
-    }
-    if block.kind() != "module" {
-        eval.block_env(block, statement, &mut env);
+    eval.block_env(site.module, site.top, &mut env);
+    if site.block.kind() != "module" {
+        eval.block_env(site.block, site.statement, &mut env);
     }
     let Value::Text {
         text,

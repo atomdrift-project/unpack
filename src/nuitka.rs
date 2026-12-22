@@ -22,8 +22,10 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::primitives::output_cap;
+
 /// Most bytes all members may hold.
-const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
+const MAX_TOTAL: usize = 1024 * 1024 * 1024;
 /// Most bytes one member may hold; a larger member fails extraction.
 pub const MAX_MEMBER: u64 = 512 * 1024 * 1024;
 /// Most members read.
@@ -191,14 +193,17 @@ struct Visitor<F> {
     visit: F,
     names: HashSet<String>,
     total: u64,
+    /// Most bytes all members may hold.
+    limit: u64,
 }
 
 impl<F: FnMut(&Path, &mut dyn Read) -> io::Result<()>> Visitor<F> {
-    fn new(visit: F) -> Self {
+    fn new(visit: F, limit: u64) -> Self {
         Self {
             visit,
             names: HashSet::new(),
             total: 0,
+            limit,
         }
     }
 
@@ -218,7 +223,7 @@ impl<F: FnMut(&Path, &mut dyn Read) -> io::Result<()>> Visitor<F> {
             .total
             .checked_add(size)
             .ok_or_else(|| io::Error::other("Nuitka member size overflow"))?;
-        if size > MAX_MEMBER || self.total > MAX_TOTAL {
+        if size > MAX_MEMBER || self.total > self.limit {
             return Err(io::Error::other("Nuitka extraction byte limit"));
         }
         let mut member = Member {
@@ -271,7 +276,8 @@ pub fn extract(
     offset: usize,
     visit: impl FnMut(&Path, &mut dyn Read) -> io::Result<()>,
 ) -> io::Result<usize> {
-    let mut visitor = Visitor::new(visit);
+    let limit = output_cap(data.len(), MAX_TOTAL) as u64;
+    let mut visitor = Visitor::new(visit, limit);
     let count = match split_toc(data, offset) {
         Some((toc, body)) => extract_toc(toc, body, !data.starts_with(b"MZ"), &mut visitor)?,
         None => extract_records(data, offset, &mut visitor)?,
@@ -322,7 +328,7 @@ fn extract_records(
     let decoder = zstd::stream::read::Decoder::new(frame)?.single_frame();
     // Names are read a unit at a time; buffering the decoder's output keeps
     // that from costing one decompression call per byte.
-    let mut reader = io::BufReader::new(decoder.take(MAX_TOTAL + 1));
+    let mut reader = io::BufReader::new(decoder.take(MAX_TOTAL as u64 + 1));
     for count in 0..MAX_MEMBERS {
         let name = if posix {
             utf8_name(&mut reader)?

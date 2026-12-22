@@ -415,7 +415,32 @@ impl Outcome {
             METHODS.iter().any(|&(listed, _)| listed == method),
             "method {method} is missing from METHODS"
         );
+        let name = if name.chars().any(|c| printable(c) != c) {
+            name.chars().map(printable).collect()
+        } else {
+            name
+        };
         self.unpacked.push(Unpacked { name, method, data });
+    }
+}
+
+/// `c`, or `_` for a character that could spoof a terminal or a file listing:
+/// controls, line separators, and invisible or direction-changing formatting.
+/// The names in [`Unpacked::name`] hold none of these.
+#[must_use]
+pub fn printable(c: char) -> char {
+    match c {
+        '\u{ad}'
+        | '\u{61c}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e007f}' => '_',
+        c if c.is_control() => '_',
+        c => c,
     }
 }
 
@@ -680,6 +705,12 @@ fn installers(data: &[u8], outcome: &mut Outcome) {
     if pyinstaller::is_pyinstaller(data) {
         match pyinstaller::extract_to_memory(data) {
             Ok(bundle) => {
+                if let Some(err) = bundle.failure {
+                    outcome.failures.push(Failure {
+                        method: "pyinstaller",
+                        reason: err.to_string(),
+                    });
+                }
                 for entry in bundle.entries {
                     outcome.push(
                         format!("pyinstaller/{}", entry.name),
@@ -699,6 +730,8 @@ fn installers(data: &[u8], outcome: &mut Outcome) {
         let read = nuitka::extract(data, offset, |path, member| {
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(member, &mut bytes)?;
+            // Growth doubles, and every member stays in memory.
+            bytes.shrink_to_fit();
             members.push((path.to_string_lossy().into_owned(), bytes));
             Ok(())
         });
@@ -953,6 +986,15 @@ mod tests {
                 assert!(METHODS.iter().any(|&(name, _)| name == file.method));
             }
         }
+    }
+
+    #[test]
+    fn recovered_names_cannot_spoof_a_terminal() {
+        let mut outcome = Outcome::default();
+        outcome.push("a\u{202e}gpj.\x1b[2J\nb".into(), "nuitka", Vec::new());
+        outcome.push("caf\u{e9}/漢.py".into(), "nuitka", Vec::new());
+        assert_eq!(outcome.unpacked[0].name, "a_gpj._[2J_b");
+        assert_eq!(outcome.unpacked[1].name, "caf\u{e9}/漢.py");
     }
 
     #[test]
