@@ -93,8 +93,8 @@ pub fn decode(source: &str) -> Vec<Layer> {
     for (offset, decoded) in crate::js_permutation::decode(source) {
         push(&mut budget, offset, decoded, Some(Language::JavaScript));
     }
-    if let Some(decoded) = crate::js_decimal_packer::decode(source) {
-        push(&mut budget, 0, decoded, Some(Language::JavaScript));
+    for (offset, decoded) in crate::js_decimal_packer::decode_scripts(source) {
+        push(&mut budget, offset, decoded, Some(Language::JavaScript));
     }
     if source.contains("atob")
         && source.contains("reverse")

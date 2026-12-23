@@ -1,7 +1,7 @@
-//! Reduce Dean Edwards' Packer (decimal radix) and constant string-array
-//! reads by literal substitution. No JavaScript is executed: the decoder
-//! body must match the canonical or simple Packer function exactly, up to
-//! parameter names, and every input must be a literal.
+//! Reduce Dean Edwards' Packer (decimal, base 36 and base 62) and constant
+//! string-array reads by literal substitution. No JavaScript is executed: the
+//! decoder body must match a published Packer function exactly, up to
+//! parameter names and optional braces, and every input must be a literal.
 use regex::Regex;
 use std::{collections::HashMap, sync::LazyLock};
 use tree_sitter::{Node, Tree};
@@ -12,15 +12,81 @@ const MAX_TOTAL: usize = 16 * 1024 * 1024;
 const MAX_NODES: usize = 2_000_000;
 const MAX_TABLE: usize = 16_384;
 const CANONICAL: &str = r#"function unpack(p,a,c,k,e,d){e=function(c){return c};if(!''.replace(/^/,String)){while(c--){d[c]=k[c]||c}k=[function(e){return d[e]}];e=function(){return'\\w+'};c=1};while(c--){if(k[c]){p=p.replace(new RegExp('\\b'+e(c)+'\\b','g'),k[c])}}return p}"#;
+static SCRIPT_ELEMENT: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<script\b[^>]*>(.*?)</script").ok());
 static WORD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?-u:\b\w+\b)").ok());
-/// The normalized canonical and simple decoder bodies, built once.
-static DECODERS: LazyLock<Option<(String, String)>> = LazyLock::new(|| {
-    let body = |source: &str| {
+/// How a decoder body spells the dictionary index `c` in the payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Digits {
+    /// `c`, in decimal.
+    Decimal,
+    /// `c.toString(36)`, whatever the radix argument says.
+    Base36,
+    /// Radix `a`: `0-9a-z`, then `String.fromCharCode(c+29)` from `A`.
+    Base62,
+}
+/// One published decoder body.
+struct Decoder {
+    body: String,
+    digits: Digits,
+    /// It substitutes every word in one pass through a function. Otherwise
+    /// it runs one `replace` per word, last to first, so a word a
+    /// replacement inserts is replaced in turn.
+    one_pass: bool,
+}
+/// The spelling function the radix decoders open with.
+const BASE36: &str = "e=function(c){return c.toString(36)};";
+const BASE62: &str = "e=function(c){return(c<a?'':e(parseInt(c/a)))+((c=c%a)>35?String.fromCharCode(c+29):c.toString(36))};";
+/// What follows it: the one-pass table when `replace` accepts a function,
+/// then the substitution loop.
+const TABLE: &str = r"if(!''.replace(/^/,String)){while(c--){d[e(c)]=k[c]||e(c)}k=[function(e){return d[e]}];e=function(){return'\\w+'};c=1};";
+const LOOP: &str =
+    r"while(c--){if(k[c]){p=p.replace(new RegExp('\\b'+e(c)+'\\b','g'),k[c])}}return p";
+/// Every published decoder body, normalized once.
+static DECODERS: LazyLock<Option<Vec<Decoder>>> = LazyLock::new(|| {
+    let decoder = |source: &str, digits, one_pass| {
         let tree = parse(source)?;
-        decoder_body(*children(tree.root_node()).first()?, source)
+        let body = decoder_body(*children(tree.root_node()).first()?, source)?;
+        Some(Decoder {
+            body,
+            digits,
+            one_pass,
+        })
     };
-    Some((body(CANONICAL)?, body(SIMPLE)?))
+    let radix =
+        |spell: &str, table: &str| format!("function unpack(p,a,c,k,e,d){{{spell}{table}{LOOP}}}");
+    Some(vec![
+        decoder(CANONICAL, Digits::Decimal, true)?,
+        decoder(SIMPLE, Digits::Decimal, false)?,
+        decoder(&radix(BASE36, TABLE), Digits::Base36, true)?,
+        decoder(&radix(BASE36, ""), Digits::Base36, false)?,
+        decoder(&radix(BASE62, TABLE), Digits::Base62, true)?,
+        decoder(&radix(BASE62, ""), Digits::Base62, false)?,
+    ])
 });
+/// The word a payload uses for dictionary entry `index`.
+fn spell(mut index: usize, digits: Digits, radix: usize) -> Option<String> {
+    let radix = match digits {
+        Digits::Decimal => return Some(index.to_string()),
+        Digits::Base36 => 36,
+        Digits::Base62 => radix,
+    };
+    let mut word = Vec::new();
+    loop {
+        let digit = u8::try_from(index % radix).ok()?;
+        word.push(match digit {
+            0..=9 => b'0' + digit,
+            10..=35 => b'a' + digit - 10,
+            _ => digit.checked_add(29)?,
+        });
+        index /= radix;
+        if index == 0 {
+            break;
+        }
+    }
+    word.reverse();
+    String::from_utf8(word).ok()
+}
 
 /// An error-free JavaScript syntax tree for `source`.
 fn parse(source: &str) -> Option<Tree> {
@@ -263,7 +329,8 @@ fn reduce_tables(source: &str, tree: &Tree) -> Option<String> {
 }
 
 // Compare the complete decoder body, preserving operators, control flow and
-// literals. Only parameter names, optional semicolons and member spelling vary.
+// literals. Only parameter names, optional semicolons, the braces around a
+// single statement and member spelling vary.
 fn normalize(
     node: Node<'_>,
     source: &str,
@@ -285,6 +352,13 @@ fn normalize(
     }
     if let Some(value) = literal(node, source) {
         return Some(format!("str{}", serde_json::to_string(&value).ok()?));
+    }
+    if node.kind() == "statement_block" {
+        let statements = children(node);
+        let mut statements = statements.iter().filter(|n| n.kind() != "empty_statement");
+        if let (Some(&only), None) = (statements.next(), statements.next()) {
+            return normalize(only, source, names, depth + 1);
+        }
     }
     if node.child_count() == 0 {
         let raw = text(node, source)?;
@@ -327,7 +401,7 @@ fn decoder_body(function: Node<'_>, source: &str) -> Option<String> {
 }
 /// One Packer layer of `source`, parsed into `tree`.
 fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
-    let (canonical, simple) = DECODERS.as_ref()?;
+    let decoders = DECODERS.as_ref()?;
     for (call, _) in nodes(tree.root_node())? {
         if call.kind() != "call_expression"
             || call
@@ -353,22 +427,27 @@ fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
         else {
             continue;
         };
-        let fast = body == *canonical;
-        if !fast && body != *simple {
+        let Some(decoder) = decoders.iter().find(|decoder| decoder.body == body) else {
             continue;
-        }
+        };
         let Some(args) = packed.child_by_field_name("arguments").map(children) else {
             continue;
         };
-        if (fast && args.len() != 6) || (!fast && !(4..=6).contains(&args.len())) {
+        if (decoder.one_pass && args.len() != 6)
+            || (!decoder.one_pass && !(4..=6).contains(&args.len()))
+        {
             continue;
         }
         let [payload, radix, count, table, rest @ ..] = args.as_slice() else {
             continue;
         };
-        if integer(*radix, source) != Some(10) {
+        let Some(radix) = integer(*radix, source).filter(|radix| match decoder.digits {
+            Digits::Decimal => *radix == 10,
+            Digits::Base36 => true,
+            Digits::Base62 => (2..=62).contains(radix),
+        }) else {
             continue;
-        }
+        };
         let Some(count) = integer(*count, source) else {
             continue;
         };
@@ -406,17 +485,22 @@ fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
         // The simple decoder replaces with a string, where `$&`, `$'`, `` $` ``
         // and `$$` are patterns, not text; the canonical one uses a function.
         if words.len() != count
-            || (!fast
+            || (!decoder.one_pass
                 && words
                     .iter()
                     .any(|w| ["$$", "$&", "$'", "$`"].iter().any(|p| w.contains(p))))
         {
             continue;
         }
-        let mut expanded = Vec::<String>::new();
+        // An empty entry stands for its own spelling and is never replaced.
+        let mut expanded = HashMap::<String, String>::new();
         let mut stored = 0usize;
-        for word in &words {
-            let item = if fast {
+        for (index, word) in words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| !word.is_empty())
+        {
+            let item = if decoder.one_pass {
                 (*word).to_owned()
             } else {
                 replace_words(word, &expanded)?
@@ -425,20 +509,20 @@ fn unpack_once(source: &str, tree: &Tree) -> Option<String> {
             if stored > MAX_TOTAL {
                 return None;
             }
-            expanded.push(item);
+            expanded.insert(spell(index, decoder.digits, radix)?, item);
         }
         let result = replace_words(&payload, &expanded)?;
         return (result.len() <= MAX_SOURCE).then_some(result);
     }
     None
 }
-fn replace_words(input: &str, words: &[String]) -> Option<String> {
+/// `input` with every word that spells an entry of `words` replaced by it.
+fn replace_words(input: &str, words: &HashMap<String, String>) -> Option<String> {
     let mut result = String::new();
     let mut at = 0;
     for found in WORD.as_ref()?.find_iter(input) {
-        let replacement = canonical_index(found.as_str())
-            .and_then(|n| words.get(n))
-            .filter(|s| !s.is_empty())
+        let replacement = words
+            .get(found.as_str())
             .map_or(found.as_str(), String::as_str);
         let prefix = input.get(at..found.start())?;
         if result
@@ -507,9 +591,87 @@ fn skip_trivia(mut s: &str) -> &str {
         }
     }
 }
-/// The source a decimal Packer `eval(function(p,a,c,k,e,d){…}(…))` wrapper
-/// unpacks to, repeating for nested layers (at most ten), with constant
-/// string-array reads substituted between layers.
+/// The one named child of `node`, if it has exactly one.
+fn only(node: Node<'_>) -> Option<Node<'_>> {
+    match children(node).as_slice() {
+        &[child] => Some(child),
+        _ => None,
+    }
+}
+/// The text of a program that is nothing but `eval("…")`, as the packers
+/// that escape a script before packing it leave it.
+fn eval_literal(source: &str, tree: &Tree) -> Option<String> {
+    let call = Some(only(tree.root_node())?)
+        .filter(|n| n.kind() == "expression_statement")
+        .and_then(only)
+        .filter(|n| n.kind() == "call_expression")?;
+    if text(call.child_by_field_name("function")?, source)? != "eval" {
+        return None;
+    }
+    let argument = only(call.child_by_field_name("arguments")?).filter(|n| n.kind() == "string")?;
+    let raw = text(argument, source)?;
+    let mut rest = raw.get(1..raw.len().checked_sub(1)?)?;
+    // JavaScript's legacy octal escapes, which the shared decoder leaves.
+    let mut result = String::new();
+    while let Some(at) = rest.find('\\') {
+        let digits = rest.get(at + 1..)?;
+        let most = if digits.starts_with(['0', '1', '2', '3']) {
+            3
+        } else {
+            2
+        };
+        let octal = digits
+            .bytes()
+            .take(most)
+            .take_while(|b| (b'0'..=b'7').contains(b))
+            .count();
+        if octal > 0 {
+            result.push_str(rest.get(..at)?);
+            let code = u8::from_str_radix(digits.get(..octal)?, 8).ok()?;
+            result.push(char::from(code));
+            rest = digits.get(octal..)?;
+        } else {
+            // One whole escape: `\x41`, `\u0041`, `\u{41}` or one character.
+            let length = match digits.as_bytes().first()? {
+                b'x' => 3,
+                b'u' if digits.as_bytes().get(1) == Some(&b'{') => digits.find('}')? + 1,
+                b'u' => 5,
+                _ => digits.chars().next()?.len_utf8(),
+            };
+            let end = at + 1 + length;
+            result.push_str(&crate::script::decode_escapes(rest.get(..end)?));
+            rest = rest.get(end..)?;
+        }
+    }
+    result.push_str(rest);
+    Some(result)
+}
+/// [`decode`] for every script in `source`: the whole text when it is a
+/// script, or the body of each `<script>` element (at most 64) of a page.
+/// Each result carries the offset its script starts at.
+#[must_use]
+pub fn decode_scripts(source: &str) -> Vec<(usize, String)> {
+    if source.len() > MAX_SOURCE || !source.contains("RegExp") || !packer_call_text(source) {
+        return Vec::new();
+    }
+    if let Some(decoded) = decode(source) {
+        return vec![(0, decoded)];
+    }
+    let Some(element) = SCRIPT_ELEMENT.as_ref() else {
+        return Vec::new();
+    };
+    element
+        .captures_iter(source)
+        .take(64)
+        .filter_map(|script| {
+            let body = script.get(1)?;
+            Some((body.start(), decode(body.as_str())?))
+        })
+        .collect()
+}
+/// The source a Packer `eval(function(p,a,c,k,e,d){…}(…))` wrapper unpacks
+/// to, repeating for nested layers (at most ten), with constant string-array
+/// reads substituted between layers.
 #[must_use]
 pub fn decode(source: &str) -> Option<String> {
     // Both decoders loop with `while`, a keyword no escape can spell.
@@ -533,9 +695,12 @@ pub fn decode(source: &str) -> Option<String> {
             }
             None => (current.clone(), tree),
         };
-        let next = tree
-            .filter(|_| packer_call_text(&reduced))
-            .and_then(|tree| unpack_once(&reduced, &tree));
+        let next = tree.and_then(|tree| {
+            packer_call_text(&reduced)
+                .then(|| unpack_once(&reduced, &tree))
+                .flatten()
+                .or_else(|| decoded.then(|| eval_literal(&reduced, &tree)).flatten())
+        });
         let Some(next) = next else {
             if decoded {
                 current = reduced;
@@ -591,6 +756,60 @@ mod tests {
             Some("console.log(42)")
         );
         Ok(())
+    }
+    fn radix(spell: &str, table: &str, arguments: &str) -> String {
+        format!("eval(function(p,a,c,k,e,r){{{spell}{table}{LOOP}}}({arguments}))")
+            .replace("d[", "r[")
+    }
+    #[test]
+    fn decodes_the_radix_spellings() {
+        // Entry 36 is `A` and 62 wraps to `10`; an empty entry is itself.
+        let words: Vec<_> = (0..63)
+            .map(|i| match i {
+                1 => String::new(),
+                36 => "console".to_owned(),
+                37 => "log".to_owned(),
+                _ => format!("w{i}"),
+            })
+            .collect();
+        let arguments = format!(
+            "'A.B(1,10,z)',62,63,'{}'.split('|'),0,{{}}",
+            words.join("|")
+        );
+        for table in [TABLE, ""] {
+            assert_eq!(
+                decode(&radix(BASE62, table, &arguments)).as_deref(),
+                Some("console.log(1,w62,w35)")
+            );
+            // Base 36 has no upper case, and entry 36 is its `10`.
+            assert_eq!(
+                decode(&radix(BASE36, table, &arguments)).as_deref(),
+                Some("A.B(1,console,w35)")
+            );
+        }
+        // Packer 2 wrote the same loops without braces.
+        let bare = radix(BASE62, TABLE, &arguments)
+            .replace("{r[e(c)]=k[c]||e(c)}", "r[e(c)]=k[c]||e(c);")
+            .replace("{if(k[c]){", "if(k[c])")
+            .replace(",k[c])}}", ",k[c]);");
+        assert_eq!(decode(&bare).as_deref(), Some("console.log(1,w62,w35)"));
+        assert!(decode(&radix(BASE62, "", &arguments).replace("c+29", "c+30")).is_none());
+    }
+    #[test]
+    fn decodes_an_escaped_script_inside_a_page() {
+        let packed = radix(
+            BASE62,
+            TABLE,
+            r#"'0("\\1\\2(\\3)\\4")',10,5,'eval|141|x62|u0063|n'.split('|'),0,{}"#,
+        );
+        assert_eq!(decode(&packed).as_deref(), Some("ab(c)\n"));
+        let page = format!("<html><b>eval(function</b><SCRIPT type='x'>{packed}</SCRIPT></html>");
+        let start = page.find("eval(function(p").unwrap();
+        assert_eq!(decode_scripts(&page), [(start, "ab(c)\n".to_owned())]);
+        assert_eq!(decode_scripts(&packed), [(0, "ab(c)\n".to_owned())]);
+        assert!(
+            decode_scripts("<script>eval(function(a){return a}('RegExp'))</script>").is_empty()
+        );
     }
     #[test]
     fn rejects_changed_semantics_or_dynamic_inputs() {
