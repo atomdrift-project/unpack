@@ -702,10 +702,10 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 [[package]]
 name = "tree-sitter"
 version = "0.28.0"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#6a58f77d08ce7aa2f560230586cb4521ba850d02"
 dependencies = [
  "cc",
- "regex",
+ "regex-automata",
  "streaming-iterator",
  "tree-sitter-language",
 ]
@@ -723,7 +723,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#6a58f77d08ce7aa2f560230586cb4521ba850d02"
 
 [[package]]
 name = "tree-sitter-lua"
