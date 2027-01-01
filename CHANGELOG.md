@@ -2,18 +2,27 @@
 
 All notable changes to unpack. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.1.0 (2026-12-22)
-
-### Features
-
-- Extract Base64-encoded deflate, zlib and gzip JavaScript payloads, including JSON envelopes, as `js-compressed-payload`.
+## 1.1.0 (2027-01-01)
 
 ### Security
 
-- Small hostile files could abort the process, exhaust memory or run for minutes in the PyInstaller, Nuitka, shellcode-stage, PowerShell, Python, Lua and JavaScript decoders. Work and output are now bounded per file.
-- One bogus PyInstaller entry no longer discards the whole bundle: the rest is recovered and `MemoryStats::failure` says why it is incomplete. Decoys no longer hide an XOR-encoded PE.
-- Recovered names never hold control, invisible or direction-changing characters.
-- The CLI replaces links planted in its output directory instead of writing through them, refuses a default output directory that is a link, accepts file names that are not UTF-8, and takes `--` to end its options.
+- A small hostile file could eat all memory, overflow the stack or spin for minutes; decoder work is now bounded.
+- The CLI now replaces symlinks planted in its output directory, instead of obediently writing through them.
+- A default output directory that is itself a symlink is now refused; use `--out` if you meant it.
+- Recovered names no longer carry control, invisible or direction-changing characters, so a listing cannot lie to your terminal.
+
+### Features
+
+- JavaScript hidden as Base64 of deflate, zlib or gzip is now extracted, JSON envelopes included, as `js-compressed-payload`.
+- Dean Edwards' Packer is now undone in base 36 and base 62, not just decimal, and inside HTML pages.
+- `MemoryStats::failure` now says why a PyInstaller bundle came out incomplete.
+- The CLI takes `--` to end its options, so a sample named like a flag is just a file.
+
+### Fixes
+
+- One bogus PyInstaller entry no longer discards the whole bundle; everything readable is recovered.
+- Decoy headers no longer hide an XOR-encoded PE.
+- File names that are not UTF-8 are now accepted; malware does not ask permission before naming itself.
 
 ## 1.0.1 (2026-12-20)
 
