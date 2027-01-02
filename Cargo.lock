@@ -839,7 +839,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "xz2"
 version = "0.1.7"
-source = "git+https://github.com/atomdrift-project/filefacts.git#0fc737ed230623ba630d6b8b3cdbce8285939a61"
+source = "git+https://github.com/atomdrift-project/filefacts.git#dc5e2ef8564817abd78467deaf93f4f5430fdc35"
 dependencies = [
  "liblzma",
 ]
